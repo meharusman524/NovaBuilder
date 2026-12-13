@@ -1,6 +1,0 @@
-{
-  "summary":  "Revised implementation plan for NovaBuilder Blog & Article Studio incorporating cover image/author/category metadata, multi-language output selector, Google SERP & OpenGraph previews, one-click Key Takeaways & FAQ sections, and local Ollama JSON parsing + blog-project insertion safeguards.",
-  "updatedAt":  "2026-12-13T07:17:02.615293520Z",
-  "requestFeedback":  true,
-  "userFacing":  true
-}
