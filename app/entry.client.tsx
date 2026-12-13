@@ -1,7 +1,6 @@
 import { startTransition } from 'react';
 import { hydrateRoot } from 'react-dom/client';
 import { HydratedRouter } from 'react-router/dom';
-import '~/utils/clearLocks';
 
 function initClientGuardsAndTheme() {
   if (typeof window === 'undefined') {
@@ -69,4 +68,8 @@ initClientGuardsAndTheme();
 
 startTransition(() => {
   hydrateRoot(document, <HydratedRouter />);
+});
+
+void import('~/utils/clearLocks').catch(() => {
+  // Non-critical console helper
 });

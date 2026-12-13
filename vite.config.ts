@@ -1,6 +1,8 @@
 import { cloudflare } from '@cloudflare/vite-plugin';
 import { reactRouter } from '@react-router/dev/vite';
 import * as dotenv from 'dotenv';
+import fs from 'node:fs';
+import path from 'node:path';
 import UnoCSS from 'unocss/vite';
 import { defineConfig, type ViteDevServer } from 'vite';
 import { optimizeCssModules } from 'vite-plugin-optimize-css-modules';
@@ -9,6 +11,42 @@ import { browserPolyfills } from './scripts/vite/browser-polyfills.ts';
 const ReactCompilerConfig = {
   target: '19',
 };
+
+function clearStaleTypegenLock(rootDir: string) {
+  const lockPath = path.join(rootDir, '.react-router', '.typegen.lock');
+
+  if (!fs.existsSync(lockPath)) {
+    return;
+  }
+
+  try {
+    const rawPid = fs.readFileSync(lockPath, 'utf8').trim();
+    const pid = Number.parseInt(rawPid, 10);
+    let isActiveOwner = false;
+
+    if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
+      try {
+        process.kill(pid, 0);
+        const procCmdlinePath = `/proc/${pid}/cmdline`;
+
+        if (fs.existsSync(procCmdlinePath)) {
+          const cmdline = fs.readFileSync(procCmdlinePath, 'utf8');
+          isActiveOwner = cmdline.includes('react-router') || cmdline.includes('vite');
+        } else {
+          isActiveOwner = true;
+        }
+      } catch {
+        isActiveOwner = false;
+      }
+    }
+
+    if (!isActiveOwner) {
+      fs.rmSync(lockPath, { force: true });
+    }
+  } catch {
+    fs.rmSync(lockPath, { force: true });
+  }
+}
 
 /*
  * Prevent miniflare from making an external network request to workers.cloudflare.com
@@ -20,6 +58,10 @@ process.env.CLOUDFLARE_CF_FETCH_ENABLED ??= 'false';
 dotenv.config({ path: ['.env.local', '.env'], quiet: true });
 
 export default defineConfig((config) => {
+  if (config.command === 'serve') {
+    clearStaleTypegenLock(process.cwd());
+  }
+
   return {
     define: {
       'process.env.NODE_ENV': JSON.stringify(process.env.NODE_ENV),
@@ -36,9 +78,9 @@ export default defineConfig((config) => {
         'Cross-Origin-Embedder-Policy': 'credentialless',
         'Cross-Origin-Opener-Policy': 'same-origin',
       },
-      // Optimize HMR
+      // Disable HMR error overlay and let safeHmrClientPlugin guard offline WS sends
       hmr: {
-        overlay: true,
+        overlay: false,
       },
     },
     preview: {
@@ -94,7 +136,7 @@ export default defineConfig((config) => {
       cssCodeSplit: true,
     },
     optimizeDeps: {
-      entries: ['app/root.tsx', 'app/routes/_index.tsx'],
+      entries: ['app/entry.client.tsx', 'app/root.tsx', 'app/routes/**/*.tsx'],
       include: [
         'react',
         'react/jsx-runtime',
@@ -111,25 +153,64 @@ export default defineConfig((config) => {
         'ai',
         '@ai-sdk/react',
         'zod',
+        '@radix-ui/react-checkbox',
+        '@radix-ui/react-collapsible',
+        '@radix-ui/react-context-menu',
         '@radix-ui/react-dialog',
         '@radix-ui/react-dropdown-menu',
+        '@radix-ui/react-label',
         '@radix-ui/react-popover',
+        '@radix-ui/react-scroll-area',
+        '@radix-ui/react-separator',
+        '@radix-ui/react-switch',
         '@radix-ui/react-tabs',
         '@radix-ui/react-tooltip',
         'react-toastify',
 
         /*
-         * These imports are added by Vite/React Router transforms, so the
-         * dependency scanner cannot reliably see them before the browser does.
+         * These imports are added by Vite/React Router transforms or loaded dynamically,
+         * so the dependency scanner cannot reliably see them before the browser does.
          * Pre-bundle them up front to avoid invalidating optimized URLs on the
          * first page load (504 "Outdated Optimize Dep").
          */
         '@octokit/rest',
+        '@webcontainer/api',
+        'shiki',
+        'diff',
+        'istextorbinary',
+        'jszip',
+        'file-saver',
+        'dompurify',
+        'react-markdown',
+        'remark-gfm',
+        'rehype-raw',
+        'rehype-sanitize',
+        'react-dnd',
+        'react-dnd-html5-backend',
+        'react-resizable-panels',
+        'react-window',
+        'date-fns',
+        'ignore',
+        'chalk',
+        'class-variance-authority',
+        'unist-util-visit',
+        '@xterm/xterm',
+        '@xterm/addon-fit',
+        '@xterm/addon-web-links',
+        '@uiw/codemirror-theme-vscode',
+        '@codemirror/autocomplete',
+        '@codemirror/commands',
+        '@codemirror/language',
+        '@codemirror/search',
+        '@codemirror/state',
+        '@codemirror/view',
         'vite-plugin-node-polyfills/shims/buffer',
         'vite-plugin-node-polyfills/shims/process',
         'js-cookie',
         'path-browserify',
         'lucide-react',
+        'lucide-react/icons/check',
+        'isomorphic-git',
       ],
     },
     environments: {
@@ -173,6 +254,7 @@ export default defineConfig((config) => {
        * package is CommonJS and exposes no named `Buffer` export.
        */
       browserPolyfills(),
+      safeHmrClientPlugin(),
       config.mode !== 'test' && cloudflare({ viteEnvironment: { name: 'ssr' } }),
       config.mode !== 'test' && reactRouter(),
       UnoCSS(),
@@ -224,6 +306,26 @@ function chrome129IssuePlugin() {
 
         next();
       });
+    },
+  };
+}
+
+function safeHmrClientPlugin() {
+  return {
+    name: 'safeHmrClientPlugin',
+    apply: 'serve' as const,
+    enforce: 'post' as const,
+    transform(code: string, id: string) {
+      if (!id.includes('vite/dist/client/client.mjs')) {
+        return null;
+      }
+
+      const patched = code.replace(
+        'ws.send(JSON.stringify(data));',
+        'if (ws && ws.readyState === ws.OPEN) ws.send(JSON.stringify(data));',
+      );
+
+      return patched !== code ? { code: patched, map: null } : null;
     },
   };
 }

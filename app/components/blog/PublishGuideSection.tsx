@@ -1,4 +1,14 @@
-import { BookOpenCheck, Check, ChevronDown, ChevronUp, Copy, Image as ImageIcon, Maximize2, X } from 'lucide-react';
+import {
+  BookOpenCheck,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  ExternalLink,
+  Image as ImageIcon,
+  Maximize2,
+  X,
+} from 'lucide-react';
 import { useState } from 'react';
 
 export type GuidePlatform = 'wordpress' | 'blogger';
@@ -14,6 +24,7 @@ interface GuideStep {
   imageAlt: string;
   imageGuideNote: string;
   copyItems?: Array<{ label: string; value: string }>;
+  actionLink?: { label: string; href: string };
 }
 
 const WORDPRESS_STEPS: GuideStep[] = [
@@ -176,6 +187,10 @@ const BLOGGER_STEPS: GuideStep[] = [
       { label: 'OAuth Playground URL', value: 'https://developers.google.com/oauthplayground' },
       { label: 'Blogger API Scope', value: 'https://www.googleapis.com/auth/blogger' },
     ],
+    actionLink: {
+      label: 'Get Google OAuth Access Token',
+      href: 'https://developers.google.com/oauthplayground',
+    },
   },
   {
     number: '05',
@@ -316,9 +331,21 @@ export function PublishGuideSection({ activePlatform, onPlatformChange }: Publis
                     ))}
                   </ol>
 
-                  {step.copyItems && step.copyItems.length > 0 && (
+                  {((step.copyItems && step.copyItems.length > 0) || step.actionLink) && (
                     <div className="flex flex-wrap gap-2 pt-1">
-                      {step.copyItems.map((item) => (
+                      {step.actionLink && (
+                        <a
+                          href={step.actionLink.href}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          style={{ backgroundColor: '#1A1630' }}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-purple-400/40 px-2.5 py-1.5 text-[11px] font-medium text-purple-200 hover:border-purple-400/70 hover:text-white"
+                        >
+                          <span>{step.actionLink.label}</span>
+                          <ExternalLink size={12} />
+                        </a>
+                      )}
+                      {step.copyItems?.map((item) => (
                         <button
                           key={item.value}
                           type="button"

@@ -64,6 +64,11 @@ export const ig = ignore().add(IGNORE_PATTERNS);
 
 export const generateId = () => Math.random().toString(36).substring(2, 15);
 
+export const yieldToMain = (): Promise<void> =>
+  new Promise((resolve) => {
+    setTimeout(resolve, 0);
+  });
+
 export const isBinaryFile = async (file: File): Promise<boolean> => {
   const chunkSize = 1024;
   const buffer = new Uint8Array(await file.slice(0, chunkSize).arrayBuffer());

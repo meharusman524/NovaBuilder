@@ -2126,9 +2126,20 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
                             </div>
 
                             <div>
-                              <label htmlFor="blogger-token" className="block text-xs font-medium text-gray-300 mb-1">
-                                Google OAuth Access Token
-                              </label>
+                              <div className="flex items-center justify-between gap-2 mb-1">
+                                <label htmlFor="blogger-token" className="block text-xs font-medium text-gray-300">
+                                  Google OAuth Access Token
+                                </label>
+                                <a
+                                  href="https://developers.google.com/oauthplayground"
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 text-[11px] font-medium text-purple-300 hover:text-purple-200 underline-offset-2 hover:underline whitespace-nowrap shrink-0"
+                                >
+                                  <span>Get Google OAuth Access Token</span>
+                                  <ExternalLink size={11} />
+                                </a>
+                              </div>
                               <input
                                 id="blogger-token"
                                 type="password"
