@@ -2,6 +2,7 @@
   "name": "novabuilder",
   "description": "NovaBuilder - AI App Builder",
   "private": true,
+  "packageManager": "pnpm@9.15.0",
   "license": "MIT",
   "sideEffects": false,
   "type": "module",
