@@ -38,7 +38,7 @@ jobs:
 
       - name: Checkout
         if: steps.check-secrets.outputs.configured == 'true'
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           persist-credentials: false
 
@@ -169,7 +169,7 @@ jobs:
 
       - name: Checkout base commit
         if: steps.check-secrets.outputs.configured == 'true'
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false

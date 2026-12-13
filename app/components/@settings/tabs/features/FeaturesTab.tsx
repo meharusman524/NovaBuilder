@@ -30,6 +30,7 @@ const FeatureCard = memo(
     <motion.div
       key={feature.id}
       layoutId={feature.id}
+      onClick={() => onToggle(feature.id, !feature.enabled)}
       className={classNames(
         'relative group cursor-pointer',
         'bg-novabuilder-elements-background-depth-2/90 border border-novabuilder-elements-borderColor',
@@ -57,7 +58,9 @@ const FeatureCard = memo(
               )}
             </div>
           </div>
-          <Switch checked={feature.enabled} onCheckedChange={(checked) => onToggle(feature.id, checked)} />
+          <div onClick={(e) => e.stopPropagation()}>
+            <Switch checked={feature.enabled} onCheckedChange={(checked) => onToggle(feature.id, checked)} />
+          </div>
         </div>
         <p className="mt-2 text-sm text-novabuilder-elements-textSecondary">{feature.description}</p>
       </div>
@@ -267,16 +270,16 @@ export default function FeaturesTab() {
               toast.success('Prompt template updated');
             }}
             className={classNames(
-              'p-2 rounded-xl text-sm min-w-[200px]',
-              'bg-novabuilder-elements-background-depth-1 border border-novabuilder-elements-borderColor',
-              'text-novabuilder-elements-textPrimary',
-              'focus:outline-none focus:ring-2 focus:ring-[#7C5CFF]/40',
-              'group-hover:border-novabuilder-elements-borderColorActive',
-              'transition-all duration-200',
+              'p-2.5 rounded-xl text-sm min-w-[220px]',
+              'bg-[#130F28] border border-white/[0.15]',
+              'text-white font-medium',
+              'focus:outline-none focus:ring-2 focus:ring-purple-500/60',
+              'group-hover:border-purple-500/50',
+              'transition-all duration-200 cursor-pointer',
             )}
           >
             {PromptLibrary.getList().map((x) => (
-              <option key={x.id} value={x.id}>
+              <option key={x.id} value={x.id} className="bg-[#130F28] text-white py-1">
                 {x.label}
               </option>
             ))}
