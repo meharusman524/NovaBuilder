@@ -1,0 +1,30 @@
+# Code Owners for NovaBuilder
+# These users/teams will automatically be requested for review when files are modified
+
+# Global ownership - repository maintainers
+* @novabuilder/maintainers
+
+# GitHub workflows and CI/CD configuration - require maintainer review
+/.github/ @novabuilder/maintainers
+/package.json @novabuilder/maintainers
+/pnpm-lock.yaml @novabuilder/maintainers
+
+# Security-sensitive configurations - require maintainer review
+/.env* @novabuilder/maintainers
+/wrangler.toml @novabuilder/maintainers  
+/Dockerfile @novabuilder/maintainers
+/docker-compose.yaml @novabuilder/maintainers
+
+# Core application architecture - require maintainer review
+/app/lib/.server/ @novabuilder/maintainers
+/app/routes/api.* @novabuilder/maintainers
+
+# Build and deployment configuration - require maintainer review
+/vite*.config.ts @novabuilder/maintainers
+/tsconfig.json @novabuilder/maintainers
+/uno.config.ts @novabuilder/maintainers
+/eslint.config.mjs @novabuilder/maintainers
+
+# Documentation (optional review)
+/*.md
+/docs/

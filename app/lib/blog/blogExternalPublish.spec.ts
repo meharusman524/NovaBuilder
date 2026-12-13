@@ -1,0 +1,395 @@
+import { describe, expect, it, vi } from 'vitest';
+import { createEmptyDraft } from '~/lib/blog/blogDraftStore';
+import {
+  compileDraftToBloggerAtom,
+  compileDraftToExternalPostHtml,
+  compileDraftToWordPressWxr,
+  toSafeHttpUrl,
+} from '~/lib/blog/blogExternalPublish';
+import { action as bloggerAction } from '~/routes/api.blog.publish-blogger';
+import { action as wordPressAction } from '~/routes/api.blog.publish-wordpress';
+
+describe('WordPress & Blogger external publishing and exports', () => {
+  it('generates valid WordPress WXR XML, Blogger Atom XML, and clean HTML with safe URLs', () => {
+    const draft = createEmptyDraft({
+      title: 'Shipping Fast with <Local> AI',
+      slug: 'shipping-fast-local-ai',
+      author: 'Usman',
+      category: 'Engineering',
+      excerpt: 'Build **fast** editorial workflows.',
+      coverImage: 'javascript:alert(1)',
+      keywords: ['ai', 'wordpress'],
+      sections: [
+        {
+          id: 's1',
+          heading: 'Why Speed Matters ]]> Today',
+          body: '- **Zero latency**\n- Local control',
+          kind: 'standard',
+        },
+      ],
+    });
+
+    expect(toSafeHttpUrl('javascript:alert(1)')).toBe('');
+    expect(toSafeHttpUrl('https://picsum.photos/seed/test/1200/630')).toBe('https://picsum.photos/seed/test/1200/630');
+
+    const html = compileDraftToExternalPostHtml(draft);
+    expect(html).not.toContain('javascript:alert');
+    expect(html).toContain('<h2>Why Speed Matters ]]&gt; Today</h2>');
+    expect(html).toContain('<li><strong>Zero latency</strong></li>');
+
+    const wxr = compileDraftToWordPressWxr(draft);
+    expect(wxr).toContain('<wp:wxr_version>1.2</wp:wxr_version>');
+    expect(wxr).toContain('<wp:post_name><![CDATA[shipping-fast-local-ai]]></wp:post_name>');
+    expect(wxr).toContain('category domain="post_tag" nicename="wordpress"');
+    expect(wxr).toContain('<![CDATA[Shipping Fast with <Local> AI]]>');
+
+    const atom = compileDraftToBloggerAtom(draft);
+    expect(atom).toContain('<feed xmlns="http://www.w3.org/2005/Atom"');
+    expect(atom).toContain('term="http://schemas.google.com/blogger/2008/kind#post"');
+    expect(atom).toContain('term="Engineering"');
+    expect(atom).toContain('term="wordpress"');
+    expect(atom).toContain('&lt;h2&gt;Why Speed Matters');
+  });
+
+  it('blocks private/SSRF WordPress URLs and uploads cleanly to valid public WordPress REST API', async () => {
+    const blockedReq = new Request('http://localhost:3000/api/blog/publish-wordpress', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        siteUrl: 'http://169.254.169.254/latest/meta-data',
+        username: 'admin',
+        applicationPassword: 'secret',
+        status: 'draft',
+        title: 'Test Post',
+        contentHtml: '<p>Hello</p>',
+      }),
+    });
+
+    const blockedRes = await wordPressAction({ request: blockedReq } as never);
+    expect(blockedRes.status).toBe(400);
+
+    const originalFetch = globalThis.fetch;
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 201,
+      json: async () => ({
+        id: 42,
+        link: 'https://exampleblog.com/?p=42',
+        status: 'draft',
+        title: { rendered: 'Test Post' },
+      }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const validReq = new Request('http://localhost:3000/api/blog/publish-wordpress', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          siteUrl: 'https://exampleblog.com/',
+          username: 'usman',
+          applicationPassword: 'abcd efgh ijkl',
+          status: 'draft',
+          title: 'Test Post',
+          slug: 'test-post',
+          contentHtml: '<p>Hello World</p>',
+        }),
+      });
+
+      const okRes = await wordPressAction({ request: validReq } as never);
+      expect(okRes.status).toBe(200);
+
+      const okJson = (await okRes.json()) as { id: number; link: string };
+      expect(okJson.id).toBe(42);
+      expect(okJson.link).toBe('https://exampleblog.com/?p=42');
+      expect(fetchMock).toHaveBeenCalledWith(
+        'https://exampleblog.com/wp-json/wp/v2/posts',
+        expect.objectContaining({ method: 'POST', redirect: 'manual' }),
+      );
+    } finally {
+      vi.stubGlobal('fetch', originalFetch);
+    }
+  });
+
+  it('validates Blogger blogId and posts cleanly to Blogger API v3', async () => {
+    const invalidIdReq = new Request('http://localhost:3000/api/blog/publish-blogger', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        blogId: '../evil',
+        accessToken: 'ya29.token',
+        title: 'My Post',
+        contentHtml: '<p>Hello</p>',
+      }),
+    });
+
+    const invalidRes = await bloggerAction({ request: invalidIdReq } as never);
+    expect(invalidRes.status).toBe(400);
+
+    const originalFetch = globalThis.fetch;
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        id: '987654',
+        url: 'https://myblog.blogspot.com/2026/12/my-post.html',
+        status: 'DRAFT',
+        title: 'My Post',
+      }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const validReq = new Request('http://localhost:3000/api/blog/publish-blogger', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          blogId: '1234567890',
+          accessToken: 'ya29.validtoken',
+          isDraft: true,
+          title: 'My Post',
+          contentHtml: '<p>Hello</p>',
+          labels: ['Guides', 'AI'],
+        }),
+      });
+
+      const okRes = await bloggerAction({ request: validReq } as never);
+      expect(okRes.status).toBe(200);
+
+      const okJson = (await okRes.json()) as { id: string; url: string };
+      expect(okJson.id).toBe('987654');
+      expect(fetchMock).toHaveBeenCalledWith(
+        'https://www.googleapis.com/blogger/v3/blogs/1234567890/posts/?isDraft=true',
+        expect.objectContaining({ method: 'POST' }),
+      );
+    } finally {
+      vi.stubGlobal('fetch', originalFetch);
+    }
+  });
+
+  it('completes Blogger OAuth popup flow, stores refresh token, auto-refreshes expired token, and supports update/schedule publishing', async () => {
+    const { loader: oauthUrlLoader } = await import('~/routes/api.blog.blogger-oauth.url');
+    const { loader: oauthCallbackLoader } = await import('~/routes/auth.blogger.callback');
+    const { loader: oauthStatusLoader } = await import('~/routes/api.blog.blogger-oauth.status');
+    const { action: oauthDisconnectAction } = await import('~/routes/api.blog.blogger-oauth.disconnect');
+
+    const cfEnv = {
+      APP_URL: 'https://preview.example.run.app',
+      GOOGLE_BLOGGER_CLIENT_ID: 'client-123.apps.googleusercontent.com',
+      GOOGLE_BLOGGER_CLIENT_SECRET: 'secret-456',
+    };
+
+    const urlRes = await oauthUrlLoader({
+      request: new Request('https://preview.example.run.app/api/blog/blogger-oauth/url'),
+      context: { cloudflare: { env: cfEnv } },
+    } as never);
+    expect(urlRes.status).toBe(200);
+
+    const urlJson = (await urlRes.json()) as { configured: boolean; url: string; callbackUrl: string };
+    expect(urlJson.configured).toBe(true);
+    expect(urlJson.callbackUrl).toBe('https://preview.example.run.app/auth/blogger/callback');
+    expect(urlJson.url).toContain('access_type=offline');
+    expect(urlJson.url).toContain('prompt=consent');
+
+    const stateCookieHeader = urlRes.headers.get('Set-Cookie') || '';
+    const stateNonceMatch = stateCookieHeader.match(/oauth_blogger_state_nonce=([^;]+)/);
+    expect(stateNonceMatch?.[1]).toBeTruthy();
+
+    const parsedAuthUrl = new URL(urlJson.url);
+    const oauthState = parsedAuthUrl.searchParams.get('state') || '';
+
+    const originalFetch = globalThis.fetch;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = String(input);
+
+      if (urlStr === 'https://oauth2.googleapis.com/token') {
+        const bodyStr = String(init?.body || '');
+
+        if (bodyStr.includes('grant_type=refresh_token')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              access_token: 'ya29.refreshed_access',
+              expires_in: 3600,
+            }),
+          } as Response;
+        }
+
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            access_token: 'ya29.initial_access',
+            refresh_token: '1//refresh_token_secret',
+            expires_in: 3600,
+          }),
+        } as Response;
+      }
+
+      if (urlStr === 'https://www.googleapis.com/blogger/v3/users/self/blogs') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            items: [{ id: '99887766', name: 'My Tech Blog', url: 'https://mytech.blogspot.com/' }],
+          }),
+        } as Response;
+      }
+
+      if (urlStr === 'https://www.googleapis.com/blogger/v3/blogs/99887766/posts/post-555') {
+        const authHeader = (init?.headers as Record<string, string>)?.Authorization;
+
+        if (authHeader === 'Bearer ya29.initial_access') {
+          return {
+            ok: false,
+            status: 401,
+            json: async () => ({ error: { message: 'Token expired' } }),
+          } as Response;
+        }
+
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 'post-555',
+            url: 'https://mytech.blogspot.com/2026/12/updated.html',
+            status: 'SCHEDULED',
+            title: 'Scheduled Post',
+          }),
+        } as Response;
+      }
+
+      throw new Error(`Unexpected fetch URL: ${urlStr}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const cbRes = await oauthCallbackLoader({
+        request: new Request(
+          `https://preview.example.run.app/auth/blogger/callback?code=auth-code-1&state=${encodeURIComponent(oauthState)}`,
+          {
+            headers: {
+              Cookie: `oauth_blogger_state_nonce=${stateNonceMatch![1]}`,
+            },
+          },
+        ),
+        context: { cloudflare: { env: cfEnv } },
+      } as never);
+      expect(cbRes.status).toBe(200);
+
+      const cbHtml = await cbRes.text();
+      expect(cbHtml).toContain('BLOGGER_OAUTH_SUCCESS');
+
+      const setCookies = cbRes.headers.get('Set-Cookie') || '';
+      const sessionMatch = setCookies.match(/oauth_blogger_session=([^;]+)/);
+      expect(sessionMatch?.[1]).toBeTruthy();
+
+      const sessionCookie = `oauth_blogger_session=${sessionMatch![1]}`;
+
+      const statusRes = await oauthStatusLoader({
+        request: new Request('https://preview.example.run.app/api/blog/blogger-oauth/status', {
+          headers: { Cookie: sessionCookie },
+        }),
+        context: { cloudflare: { env: cfEnv } },
+      } as never);
+      const statusJson = (await statusRes.json()) as {
+        connected: boolean;
+        hasRefreshToken: boolean;
+        blogs: Array<{ id: string; name: string }>;
+      };
+      expect(statusJson.connected).toBe(true);
+      expect(statusJson.hasRefreshToken).toBe(true);
+      expect(statusJson.blogs[0]?.id).toBe('99887766');
+
+      // Test updating an existing post with scheduling when initial token triggers 401 -> automatic refresh rotation
+      const updateRes = await bloggerAction({
+        request: new Request('https://preview.example.run.app/api/blog/publish-blogger', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Cookie: sessionCookie,
+            Origin: 'https://preview.example.run.app',
+          },
+          body: JSON.stringify({
+            blogId: '99887766',
+            postId: 'post-555',
+            isDraft: false,
+            scheduledAt: '2026-12-25T10:00:00.000Z',
+            title: 'Scheduled Post',
+            contentHtml: '<p>Updated body</p>',
+            labels: ['Guides', 'Blogger'],
+          }),
+        }),
+        context: { cloudflare: { env: cfEnv } },
+      } as never);
+
+      expect(updateRes.status).toBe(200);
+
+      const updateJson = (await updateRes.json()) as { id: string; updatedExisting: boolean; status: string };
+      expect(updateJson.id).toBe('post-555');
+      expect(updateJson.updatedExisting).toBe(true);
+
+      // CSRF protection: cross-origin disconnect must be rejected with 403
+      const badDisconnect = await oauthDisconnectAction({
+        request: new Request('https://preview.example.run.app/api/blog/blogger-oauth/disconnect', {
+          method: 'POST',
+          headers: { Cookie: sessionCookie, Origin: 'https://evil.example.com' },
+        }),
+        context: { cloudflare: { env: cfEnv } },
+      } as never);
+      expect(badDisconnect.status).toBe(403);
+
+      const goodDisconnect = await oauthDisconnectAction({
+        request: new Request('https://preview.example.run.app/api/blog/blogger-oauth/disconnect', {
+          method: 'POST',
+          headers: { Cookie: sessionCookie, Origin: 'https://preview.example.run.app' },
+        }),
+        context: { cloudflare: { env: cfEnv } },
+      } as never);
+      expect(goodDisconnect.status).toBe(200);
+    } finally {
+      vi.stubGlobal('fetch', originalFetch);
+    }
+  });
+
+  it('resolves Blogger Blog ID from public website URL using GOOGLE_BLOGGER_API_KEY and blocks private URLs', async () => {
+    const { loader: lookupLoader } = await import('~/routes/api.blog.blogger-lookup');
+
+    const blockedRes = await lookupLoader({
+      request: new Request('http://localhost:3000/api/blog/blogger-lookup?url=http://127.0.0.1:8080'),
+      context: { cloudflare: { env: { GOOGLE_BLOGGER_API_KEY: 'api-key-test' } } },
+    } as never);
+    expect(blockedRes.status).toBe(400);
+
+    const originalFetch = globalThis.fetch;
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        id: '44556677',
+        name: 'Looked Up Blog',
+        url: 'https://lookedup.blogspot.com/',
+      }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const okRes = await lookupLoader({
+        request: new Request('http://localhost:3000/api/blog/blogger-lookup?url=https://lookedup.blogspot.com'),
+        context: { cloudflare: { env: { GOOGLE_BLOGGER_API_KEY: 'api-key-test' } } },
+      } as never);
+      expect(okRes.status).toBe(200);
+
+      const data = (await okRes.json()) as { id: string; name: string };
+      expect(data.id).toBe('44556677');
+      expect(data.name).toBe('Looked Up Blog');
+    } finally {
+      vi.stubGlobal('fetch', originalFetch);
+    }
+  });
+});

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: NovaBuilder issues
+    url: https://github.com/novabuilder/novabuilder/issues/new/choose
+    about: Report issues related to NovaBuilder
+  - name: Chat
+    url: https://thinktank.ottomator.ai
+    about: Ask questions and discuss with other NovaBuilder users.

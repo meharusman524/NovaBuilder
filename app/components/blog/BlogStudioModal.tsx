@@ -1,0 +1,2290 @@
+import { useStore } from '@nanostores/react';
+import * as RadixDialog from '@radix-ui/react-dialog';
+import {
+  ArrowDown,
+  ArrowUp,
+  BookOpenText,
+  Calendar,
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  FileCode2,
+  Globe,
+  HelpCircle,
+  Image as ImageIcon,
+  ListChecks,
+  Loader2,
+  Plus,
+  RefreshCw,
+  Rocket,
+  Search,
+  Sparkles,
+  Trash2,
+  Upload,
+  Wand2,
+  X,
+} from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate } from 'react-router';
+import { toast } from 'react-toastify';
+import { PublishGuideSection, type GuidePlatform } from '~/components/blog/PublishGuideSection';
+import { SeoAnalyzerPanel } from '~/components/blog/SeoAnalyzerPanel';
+import {
+  buildOfflineStarterDraft,
+  buildOfflineStructuredBlock,
+  generateBlogOutlineAndSeo,
+  generateFullBlogArticle,
+  generateStructuredBlock,
+  persistBlogLlmSelection,
+  resolveActiveLlmConfig,
+  rewriteBlogSection,
+} from '~/lib/blog/blogAiService';
+import {
+  activeBlogDraftIdStore,
+  BLOG_LANGUAGES,
+  BLOG_LENGTH_OPTIONS,
+  BLOG_TONES,
+  blogDraftsStore,
+  compileDraftToHtml,
+  compileDraftToMarkdown,
+  computeArticleMetrics,
+  createEmptyDraft,
+  createId,
+  CURATED_COVER_PRESETS,
+  deleteBlogDraft,
+  getDefaultCoverImage,
+  initBlogDrafts,
+  isDeterministicSeedCover,
+  isUploadedCoverImage,
+  loadSavedBloggerSitePrefs,
+  loadSavedWordPressSitePrefs,
+  readCustomCoverImageFile,
+  sanitizeCoverImageUrl,
+  saveBloggerSitePrefs,
+  saveWordPressSitePrefs,
+  selectBlogDraft,
+  slugifyTitle,
+  upsertBlogDraft,
+} from '~/lib/blog/blogDraftStore';
+import {
+  compileDraftToBloggerAtom,
+  compileDraftToExternalPostHtml,
+  compileDraftToWordPressWxr,
+  publishDraftToBlogger,
+  publishDraftToWordPress,
+} from '~/lib/blog/blogExternalPublish';
+import { analyzeBlogSeo } from '~/lib/blog/blogSeoAnalyzer';
+import {
+  insertDraftIntoActiveBlogProject,
+  inspectWorkspaceBlogStatus,
+  launchNewBlogSiteWithDraft,
+  scaffoldBlogRouteInActiveProject,
+} from '~/lib/blog/blogSiteBridge';
+import { workbenchStore } from '~/lib/stores/workbench';
+import type {
+  BlogArticleBrief,
+  BlogArticleDraft,
+  BlogLanguage,
+  BlogLength,
+  BlogRewriteAction,
+  BlogSection,
+  BlogTone,
+} from '~/types/blog';
+import { PROVIDER_LIST } from '~/utils/constants';
+
+interface BlogStudioModalProps {
+  open: boolean;
+  onClose: () => void;
+  initialTopic?: string;
+}
+
+type StudioViewTab = 'editor' | 'seo-preview' | 'seo-analyzer' | 'external-publish';
+
+export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModalProps) {
+  const navigate = useNavigate();
+  const drafts = useStore(blogDraftsStore);
+  const activeDraftId = useStore(activeBlogDraftIdStore);
+  const workbenchFiles = useStore(workbenchStore.files);
+
+  const [viewTab, setViewTab] = useState<StudioViewTab>('editor');
+  const [keywordInput, setKeywordInput] = useState('');
+  const [isGenerating, setIsGenerating] = useState<'full' | 'outline' | 'takeaways' | 'faq' | null>(null);
+  const [rewritingSectionId, setRewritingSectionId] = useState<string | null>(null);
+  const [customInstructionTarget, setCustomInstructionTarget] = useState<string | null>(null);
+  const [customInstructionText, setCustomInstructionText] = useState('');
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [coverImageError, setCoverImageError] = useState(false);
+  const [coverUploadBusy, setCoverUploadBusy] = useState(false);
+  const [coverUploadError, setCoverUploadError] = useState<string | null>(null);
+  const coverFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [copiedFormat, setCopiedFormat] = useState<'md' | 'html' | 'blogger-html' | null>(null);
+  const [isPublishing, setIsPublishing] = useState(false);
+  const [showNonBlogPrompt, setShowNonBlogPrompt] = useState(false);
+
+  const [wpSiteUrl, setWpSiteUrl] = useState(() => loadSavedWordPressSitePrefs().siteUrl);
+  const [wpUsername, setWpUsername] = useState(() => loadSavedWordPressSitePrefs().username);
+  const [wpAppPassword, setWpAppPassword] = useState('');
+  const [wpStatus, setWpStatus] = useState<'draft' | 'publish'>('draft');
+  const [wpBusy, setWpBusy] = useState(false);
+  const [wpError, setWpError] = useState<string | null>(null);
+  const [wpPublishedLink, setWpPublishedLink] = useState<string | null>(null);
+
+  const [bloggerBlogId, setBloggerBlogId] = useState(() => loadSavedBloggerSitePrefs().blogId);
+  const [bloggerBlogName] = useState(() => loadSavedBloggerSitePrefs().blogName || '');
+  const [bloggerToken, setBloggerToken] = useState(() => loadSavedBloggerSitePrefs().accessToken || '');
+  const [bloggerApiKey, setBloggerApiKey] = useState(() => loadSavedBloggerSitePrefs().apiKey || '');
+  const [bloggerPublishMode, setBloggerPublishMode] = useState<'draft' | 'publish' | 'schedule'>('draft');
+  const [bloggerScheduledAt, setBloggerScheduledAt] = useState('');
+  const [bloggerIncludeCover, setBloggerIncludeCover] = useState(true);
+  const [bloggerPostAction, setBloggerPostAction] = useState<'create' | 'update'>('create');
+  const [bloggerBusy, setBloggerBusy] = useState(false);
+  const [bloggerError, setBloggerError] = useState<string | null>(null);
+  const [bloggerPublishedUrl, setBloggerPublishedUrl] = useState<string | null>(null);
+
+  const [guidePlatform, setGuidePlatform] = useState<GuidePlatform>('wordpress');
+  const guideSectionRef = useRef<HTMLDivElement | null>(null);
+
+  const initialLlm = useMemo(() => resolveActiveLlmConfig(), [open]);
+  const [selectedProviderName, setSelectedProviderName] = useState(initialLlm.providerName);
+  const [selectedModelName, setSelectedModelName] = useState(initialLlm.modelName);
+
+  const activeDraft = useMemo(() => {
+    return drafts.find((item) => item.id === activeDraftId) || drafts[0] || createEmptyDraft();
+  }, [drafts, activeDraftId]);
+
+  const activeLlm = useMemo(
+    () =>
+      resolveActiveLlmConfig({
+        providerName: selectedProviderName,
+        modelName: selectedModelName,
+      }),
+    [selectedProviderName, selectedModelName, open],
+  );
+
+  const availableModelsForProvider = useMemo(() => {
+    const providerMeta = PROVIDER_LIST.find((p) => p.name === selectedProviderName);
+    const staticModels = providerMeta?.staticModels?.map((m) => m.name) || [];
+
+    if (staticModels.length > 0) {
+      return staticModels;
+    }
+
+    if (selectedProviderName === 'Ollama') {
+      return ['qwen3.5:4b', 'llama3.2:8b', 'deepseek-coder-v2', 'codegemma:7b'];
+    }
+
+    return [selectedModelName || 'local-model'];
+  }, [selectedProviderName, selectedModelName]);
+
+  useEffect(() => {
+    if (open) {
+      const next = resolveActiveLlmConfig();
+      setSelectedProviderName(next.providerName);
+      setSelectedModelName(next.modelName);
+    }
+  }, [open]);
+
+  const metrics = useMemo(() => computeArticleMetrics(activeDraft), [activeDraft]);
+  const seoAnalysis = useMemo(() => analyzeBlogSeo(activeDraft), [activeDraft]);
+
+  const workspaceStatus = useMemo(() => inspectWorkspaceBlogStatus(workbenchFiles), [workbenchFiles]);
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+
+    const current = initBlogDrafts();
+    const cleanedInitialTopic = initialTopic?.trim();
+
+    if (cleanedInitialTopic && cleanedInitialTopic !== current.topic) {
+      const fresh = createEmptyDraft({
+        topic: cleanedInitialTopic,
+        title: cleanedInitialTopic,
+        slug: slugifyTitle(cleanedInitialTopic),
+      });
+      upsertBlogDraft(fresh);
+    }
+
+    setAiError(null);
+    setShowNonBlogPrompt(false);
+  }, [open, initialTopic]);
+
+  useEffect(() => {
+    setCoverImageError(false);
+  }, [activeDraft.coverImage, activeDraft.id]);
+
+  useEffect(() => {
+    if (activeDraft.publishedToBlogger?.postId && activeDraft.publishedToBlogger.blogId === bloggerBlogId.trim()) {
+      setBloggerPostAction('update');
+    } else {
+      setBloggerPostAction('create');
+    }
+  }, [activeDraft.id, activeDraft.publishedToBlogger, bloggerBlogId]);
+
+  const bloggerLookupUrl = '';
+  const bloggerPopupRef = useRef<Window | null>(null);
+  const bloggerPollTimerRef = useRef<number | null>(null);
+
+  const stopBloggerPopupPoll = () => {
+    if (bloggerPollTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearInterval(bloggerPollTimerRef.current);
+      bloggerPollTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const win = window as unknown as Record<string, unknown>;
+      win.bloggerPopupRef = bloggerPopupRef;
+      win.bloggerPollTimerRef = bloggerPollTimerRef;
+      win.bloggerLookupUrl = bloggerLookupUrl;
+      win.stopBloggerPopupPoll = stopBloggerPopupPoll;
+    }
+
+    return () => {
+      stopBloggerPopupPoll();
+    };
+  }, []);
+
+  const updateActiveDraft = (patch: Partial<BlogArticleDraft>) => {
+    upsertBlogDraft({
+      ...activeDraft,
+      ...patch,
+    });
+  };
+
+  const buildBriefFromDraft = (): BlogArticleBrief => ({
+    topic: activeDraft.topic.trim() || activeDraft.title.trim(),
+    language: activeDraft.language,
+    audience: activeDraft.audience.trim() || 'Founders, developers, and creators',
+    tone: activeDraft.tone,
+    targetLength: activeDraft.targetLength,
+    category: activeDraft.category.trim() || 'Guides',
+    author: activeDraft.author.trim() || 'NovaBuilder Editorial',
+    keywords: activeDraft.keywords,
+  });
+
+  const handleAddKeyword = () => {
+    const clean = keywordInput.trim();
+
+    if (!clean) {
+      return;
+    }
+
+    const split = clean
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean);
+
+    const nextKeywords = Array.from(new Set([...activeDraft.keywords, ...split]));
+    updateActiveDraft({ keywords: nextKeywords });
+    setKeywordInput('');
+  };
+
+  const handleRemoveKeyword = (keyword: string) => {
+    updateActiveDraft({
+      keywords: activeDraft.keywords.filter((item) => item !== keyword),
+    });
+  };
+
+  const handleGenerateOutline = async () => {
+    const brief = buildBriefFromDraft();
+
+    if (!brief.topic) {
+      toast.info('Enter a blog topic first to generate an outline.');
+      return;
+    }
+
+    setAiError(null);
+    setIsGenerating('outline');
+
+    try {
+      const generated = await generateBlogOutlineAndSeo(brief, {
+        providerName: selectedProviderName,
+        modelName: selectedModelName,
+      });
+      const keepCustomCover =
+        Boolean(activeDraft.coverImage.trim()) && !isDeterministicSeedCover(activeDraft.coverImage);
+      updateActiveDraft({
+        ...generated,
+        coverImage: keepCustomCover ? activeDraft.coverImage : generated.coverImage,
+        topic: brief.topic,
+      });
+      toast.success('Generated SEO outline, title ideas, and meta tags.');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to generate outline.';
+      setAiError(message);
+    } finally {
+      setIsGenerating(null);
+    }
+  };
+
+  const handleGenerateFullArticle = async () => {
+    const brief = buildBriefFromDraft();
+
+    if (!brief.topic) {
+      toast.info('Enter a blog topic first to write a full article.');
+      return;
+    }
+
+    setAiError(null);
+    setIsGenerating('full');
+
+    try {
+      const generated = await generateFullBlogArticle(brief, activeDraft.sections, {
+        providerName: selectedProviderName,
+        modelName: selectedModelName,
+      });
+      const keepCustomCover =
+        Boolean(activeDraft.coverImage.trim()) && !isDeterministicSeedCover(activeDraft.coverImage);
+      updateActiveDraft({
+        ...generated,
+        coverImage: keepCustomCover ? activeDraft.coverImage : generated.coverImage,
+        topic: brief.topic,
+      });
+      setViewTab('editor');
+      toast.success('Full SEO blog article generated.');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to generate article.';
+      setAiError(message);
+    } finally {
+      setIsGenerating(null);
+    }
+  };
+
+  const handleUseOfflineStarter = () => {
+    const brief = buildBriefFromDraft();
+
+    const starter = buildOfflineStarterDraft({
+      ...brief,
+      topic: brief.topic || 'Modern Product Engineering Workflow',
+    });
+
+    const keepCustomCover = Boolean(activeDraft.coverImage.trim()) && !isDeterministicSeedCover(activeDraft.coverImage);
+
+    upsertBlogDraft({
+      ...starter,
+      id: activeDraft.id,
+      coverImage: keepCustomCover ? activeDraft.coverImage : starter.coverImage,
+      publishedToProject: activeDraft.publishedToProject,
+    });
+    setAiError(null);
+    toast.success('Created a structured article starter you can edit and publish.');
+  };
+
+  const handleAppendStructuredBlock = async (blockType: 'takeaways' | 'faq') => {
+    setAiError(null);
+    setIsGenerating(blockType);
+
+    try {
+      const block = await generateStructuredBlock(activeDraft, blockType, {
+        providerName: selectedProviderName,
+        modelName: selectedModelName,
+      });
+      updateActiveDraft({
+        sections: [...activeDraft.sections, block],
+      });
+      toast.success(blockType === 'takeaways' ? 'Added Key Takeaways section.' : 'Added SEO FAQ section.');
+    } catch {
+      const fallbackBlock = buildOfflineStructuredBlock(activeDraft, blockType);
+      updateActiveDraft({
+        sections: [...activeDraft.sections, fallbackBlock],
+      });
+      toast.info(
+        blockType === 'takeaways' ? 'Added structured Key Takeaways template.' : 'Added structured FAQ template.',
+      );
+    } finally {
+      setIsGenerating(null);
+    }
+  };
+
+  const handleRewriteSection = async (section: BlogSection, action: BlogRewriteAction, customInstruction?: string) => {
+    setAiError(null);
+    setRewritingSectionId(section.id);
+
+    try {
+      const rewritten = await rewriteBlogSection(activeDraft, section, action, customInstruction, {
+        providerName: selectedProviderName,
+        modelName: selectedModelName,
+      });
+      updateActiveDraft({
+        sections: activeDraft.sections.map((item) =>
+          item.id === section.id
+            ? {
+                ...item,
+                heading: rewritten.heading,
+                body: rewritten.body,
+              }
+            : item,
+        ),
+      });
+      setCustomInstructionTarget(null);
+      setCustomInstructionText('');
+      toast.success('Updated section with AI.');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to rewrite section.';
+      setAiError(message);
+    } finally {
+      setRewritingSectionId(null);
+    }
+  };
+
+  const handleAddBlankSection = () => {
+    const nextSection: BlogSection = {
+      id: createId('sec'),
+      heading: `New Section ${activeDraft.sections.length + 1}`,
+      body: '',
+      kind: 'standard',
+    };
+    updateActiveDraft({
+      sections: [...activeDraft.sections, nextSection],
+    });
+  };
+
+  const handleUpdateSection = (id: string, patch: Partial<BlogSection>) => {
+    updateActiveDraft({
+      sections: activeDraft.sections.map((item) => (item.id === id ? { ...item, ...patch } : item)),
+    });
+  };
+
+  const handleMoveSection = (index: number, direction: -1 | 1) => {
+    const nextIndex = index + direction;
+
+    if (nextIndex < 0 || nextIndex >= activeDraft.sections.length) {
+      return;
+    }
+
+    const updated = [...activeDraft.sections];
+    const [removed] = updated.splice(index, 1);
+    updated.splice(nextIndex, 0, removed);
+    updateActiveDraft({ sections: updated });
+  };
+
+  const handleDeleteSection = (id: string) => {
+    updateActiveDraft({
+      sections: activeDraft.sections.filter((item) => item.id !== id),
+    });
+  };
+
+  const handleCopy = async (format: 'md' | 'html' | 'blogger-html') => {
+    const content =
+      format === 'md'
+        ? compileDraftToMarkdown(activeDraft)
+        : format === 'blogger-html'
+          ? compileDraftToExternalPostHtml(activeDraft, true)
+          : compileDraftToHtml(activeDraft);
+
+    try {
+      await navigator.clipboard.writeText(content);
+      setCopiedFormat(format);
+      toast.success(
+        format === 'md'
+          ? 'Copied Markdown to clipboard.'
+          : format === 'blogger-html'
+            ? 'Copied Blogger-ready HTML to clipboard.'
+            : 'Copied HTML to clipboard.',
+      );
+      setTimeout(() => setCopiedFormat(null), 1800);
+    } catch {
+      toast.error('Clipboard access is unavailable in this browser context.');
+    }
+  };
+
+  const triggerTextFileDownload = (filename: string, mimeType: string, content: string) => {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleDownloadMarkdown = () => {
+    const content = compileDraftToMarkdown(activeDraft);
+    triggerTextFileDownload(
+      `${slugifyTitle(activeDraft.slug || activeDraft.title)}.md`,
+      'text/markdown;charset=utf-8',
+      content,
+    );
+  };
+
+  const handleDownloadWordPressXml = () => {
+    const xml = compileDraftToWordPressWxr(activeDraft);
+    triggerTextFileDownload(
+      `${slugifyTitle(activeDraft.slug || activeDraft.title)}-wordpress.xml`,
+      'application/xml;charset=utf-8',
+      xml,
+    );
+    toast.success('Downloaded WordPress WXR XML import file.');
+  };
+
+  const handleDownloadBloggerXml = () => {
+    const xml = compileDraftToBloggerAtom(activeDraft);
+    triggerTextFileDownload(
+      `${slugifyTitle(activeDraft.slug || activeDraft.title)}-blogger.xml`,
+      'application/atom+xml;charset=utf-8',
+      xml,
+    );
+    toast.success('Downloaded Blogger Atom XML import file.');
+  };
+
+  const handlePublishWordPress = async () => {
+    setWpError(null);
+    setWpPublishedLink(null);
+    setWpBusy(true);
+    saveWordPressSitePrefs({ siteUrl: wpSiteUrl, username: wpUsername });
+
+    try {
+      const result = await publishDraftToWordPress(activeDraft, {
+        siteUrl: wpSiteUrl,
+        username: wpUsername,
+        applicationPassword: wpAppPassword,
+        status: wpStatus,
+      });
+      setWpPublishedLink(result.link);
+      toast.success(wpStatus === 'publish' ? 'Published post live on WordPress!' : 'Saved post draft on WordPress!');
+    } catch (error) {
+      setWpError(error instanceof Error ? error.message : 'WordPress publish failed.');
+    } finally {
+      setWpBusy(false);
+    }
+  };
+
+  const handlePublishBlogger = async () => {
+    setBloggerError(null);
+    setBloggerPublishedUrl(null);
+
+    if (bloggerPublishMode === 'schedule' && !bloggerScheduledAt.trim()) {
+      setBloggerError('Choose a future date and time to schedule your Blogger post.');
+      return;
+    }
+
+    setBloggerBusy(true);
+    saveBloggerSitePrefs({
+      blogId: bloggerBlogId,
+      blogName: bloggerBlogName,
+      accessToken: bloggerToken,
+      apiKey: bloggerApiKey,
+    });
+
+    const parsedLabels = Array.from(
+      new Set([activeDraft.category, ...activeDraft.keywords].map((item) => item.trim()).filter(Boolean)),
+    );
+
+    const existingPostId =
+      bloggerPostAction === 'update' && activeDraft.publishedToBlogger?.blogId === bloggerBlogId.trim()
+        ? activeDraft.publishedToBlogger.postId
+        : undefined;
+
+    try {
+      const result = await publishDraftToBlogger(activeDraft, {
+        blogId: bloggerBlogId,
+        postId: existingPostId,
+        accessToken: bloggerToken.trim() || undefined,
+        apiKey: bloggerApiKey.trim() || undefined,
+        isDraft: bloggerPublishMode === 'draft',
+        scheduledAt: bloggerPublishMode === 'schedule' ? new Date(bloggerScheduledAt).toISOString() : undefined,
+        labels: parsedLabels,
+        includeCoverImage: bloggerIncludeCover,
+      });
+
+      updateActiveDraft({
+        publishedToBlogger: {
+          blogId: bloggerBlogId.trim(),
+          postId: result.id,
+          url: result.url,
+          status: result.status,
+          publishedAt: new Date().toISOString(),
+        },
+      });
+      setBloggerPublishedUrl(result.url);
+      toast.success(
+        result.updatedExisting
+          ? 'Updated existing post on Blogger!'
+          : bloggerPublishMode === 'draft'
+            ? 'Saved post draft on Blogger!'
+            : bloggerPublishMode === 'schedule'
+              ? 'Scheduled post on Blogger!'
+              : 'Published post live on Blogger!',
+      );
+    } catch (error) {
+      setBloggerError(error instanceof Error ? error.message : 'Blogger publish failed.');
+    } finally {
+      setBloggerBusy(false);
+    }
+  };
+
+  const handleInsertIntoCurrentBlog = async () => {
+    setIsPublishing(true);
+
+    try {
+      const result = await insertDraftIntoActiveBlogProject(activeDraft);
+      updateActiveDraft({
+        publishedToProject: {
+          slug: result.slug,
+          targetPath: result.targetPath,
+          publishedAt: new Date().toISOString(),
+          mode: 'active-project',
+        },
+      });
+      setShowNonBlogPrompt(false);
+      toast.success(
+        result.updatedExisting
+          ? `Updated existing post "/${result.slug}" in ${result.targetPath}.`
+          : `Inserted post "/${result.slug}" into ${result.targetPath}.`,
+      );
+      onClose();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Failed to insert article into project.');
+    } finally {
+      setIsPublishing(false);
+    }
+  };
+
+  const handleScaffoldBlogRoute = async () => {
+    setIsPublishing(true);
+
+    try {
+      const result = await scaffoldBlogRouteInActiveProject(activeDraft);
+      updateActiveDraft({
+        publishedToProject: {
+          slug: result.slug,
+          targetPath: result.targetPath,
+          publishedAt: new Date().toISOString(),
+          mode: 'scaffolded-blog-route',
+        },
+      });
+      setShowNonBlogPrompt(false);
+      toast.success(`Scaffolded /blog.html and src/data/blogPosts.ts with "/${result.slug}".`);
+      onClose();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Failed to scaffold blog route.');
+    } finally {
+      setIsPublishing(false);
+    }
+  };
+
+  const handleLaunchNewBlogSite = async () => {
+    setIsPublishing(true);
+
+    try {
+      const result = await launchNewBlogSiteWithDraft(activeDraft, (to) => navigate(to));
+      updateActiveDraft({
+        publishedToProject: {
+          chatId: result.chatId,
+          slug: result.slug,
+          targetPath: result.targetPath,
+          publishedAt: new Date().toISOString(),
+          mode: 'new-blog-site',
+        },
+      });
+      setShowNonBlogPrompt(false);
+      toast.success(`Launched Editorial Blog site with "${activeDraft.title}".`);
+      onClose();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Failed to create blog site project.');
+    } finally {
+      setIsPublishing(false);
+    }
+  };
+
+  const handlePrimaryInsertClick = () => {
+    if (!activeDraft.title.trim()) {
+      toast.info('Add an article title before publishing.');
+      return;
+    }
+
+    if (workspaceStatus === 'empty') {
+      void handleLaunchNewBlogSite();
+      return;
+    }
+
+    if (workspaceStatus === 'blog-project') {
+      void handleInsertIntoCurrentBlog();
+      return;
+    }
+
+    setShowNonBlogPrompt(true);
+  };
+
+  const handleNewDraft = () => {
+    const next = createEmptyDraft();
+    upsertBlogDraft(next);
+    setViewTab('editor');
+    setAiError(null);
+  };
+
+  const handleDeleteCurrentDraft = () => {
+    deleteBlogDraft(activeDraft.id);
+    toast.info('Draft removed.');
+  };
+
+  const handleCoverFileSelect = async (file: File | null | undefined) => {
+    if (!file) {
+      return;
+    }
+
+    setCoverUploadError(null);
+    setCoverImageError(false);
+    setCoverUploadBusy(true);
+
+    try {
+      const dataUrl = await readCustomCoverImageFile(file);
+      updateActiveDraft({ coverImage: dataUrl });
+      toast.success('Custom cover image added.');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Could not load custom image.';
+      setCoverUploadError(message);
+    } finally {
+      setCoverUploadBusy(false);
+
+      if (coverFileInputRef.current) {
+        coverFileInputRef.current.value = '';
+      }
+    }
+  };
+
+  const isUploadedCover = isUploadedCoverImage(activeDraft.coverImage);
+  const sanitizedCover = sanitizeCoverImageUrl(activeDraft.coverImage);
+  const hasInvalidNonEmptyCover = Boolean(activeDraft.coverImage.trim()) && !sanitizedCover;
+
+  const resolvedCoverUrl =
+    sanitizedCover ||
+    (activeDraft.coverImage.trim() ? '' : getDefaultCoverImage(activeDraft.slug || activeDraft.title));
+
+  return (
+    <RadixDialog.Root open={open} onOpenChange={(nextOpen) => !nextOpen && onClose()}>
+      <RadixDialog.Portal>
+        <RadixDialog.Overlay className="fixed inset-0 z-[210] bg-black/75 backdrop-blur-sm" />
+        <div className="fixed inset-0 z-[211] flex items-center justify-center p-2 sm:p-4">
+          <RadixDialog.Content
+            aria-describedby={undefined}
+            className="relative flex h-[92vh] w-full max-w-[1280px] flex-col overflow-hidden rounded-2xl border border-white/[0.1] bg-[#0B0918] text-gray-100 shadow-[0_28px_90px_rgba(0,0,0,0.85)] focus:outline-none"
+          >
+            {/* Header Bar */}
+            <header className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] bg-[#130F28] px-4 py-3 sm:px-5">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-purple-400/30 bg-[#1E1740] text-purple-300">
+                  <BookOpenText size={18} />
+                </div>
+                <div className="min-w-0">
+                  <RadixDialog.Title className="text-sm sm:text-base font-semibold text-white truncate">
+                    Blog &amp; Article Studio
+                  </RadixDialog.Title>
+                  <p className="text-[11px] text-gray-400 truncate">
+                    Write SEO articles in {activeDraft.language} · Active Model:{' '}
+                    <span className="text-purple-300 font-medium">
+                      {activeLlm.providerName} / {activeLlm.modelName}
+                    </span>
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {/* Draft switcher */}
+                <select
+                  aria-label="Select saved article draft"
+                  value={activeDraft.id}
+                  onChange={(e) => selectBlogDraft(e.target.value)}
+                  className="max-w-[180px] rounded-lg border border-white/[0.1] bg-[#0B0918] px-2.5 py-1.5 text-xs text-gray-200 focus:border-purple-500/60 focus:outline-none"
+                >
+                  {drafts.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.title || 'Untitled Draft'}
+                    </option>
+                  ))}
+                </select>
+
+                <button
+                  type="button"
+                  onClick={handleNewDraft}
+                  style={{ backgroundColor: '#1A1630' }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-white/[0.1] px-2.5 py-1.5 text-xs font-medium text-gray-200 hover:border-purple-400/40 hover:text-white transition whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Plus size={13} />
+                  <span>New Draft</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleDeleteCurrentDraft}
+                  title="Delete current draft"
+                  aria-label="Delete current draft"
+                  style={{ backgroundColor: '#1A1630' }}
+                  className="inline-flex items-center justify-center rounded-lg border border-white/[0.1] p-1.5 text-gray-400 hover:border-rose-500/40 hover:text-rose-300 transition shrink-0 cursor-pointer"
+                >
+                  <Trash2 size={14} />
+                </button>
+
+                {/* View Mode Tabs */}
+                <div className="inline-flex items-center rounded-lg border border-white/[0.1] bg-[#0B0918] p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setViewTab('editor')}
+                    style={{
+                      backgroundColor: viewTab === 'editor' ? '#6D28D9' : 'transparent',
+                      color: viewTab === 'editor' ? '#FFFFFF' : '#9CA3AF',
+                    }}
+                    className="rounded-md px-2.5 py-1 text-xs font-medium transition whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Article Editor
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewTab('seo-preview')}
+                    style={{
+                      backgroundColor: viewTab === 'seo-preview' ? '#6D28D9' : 'transparent',
+                      color: viewTab === 'seo-preview' ? '#FFFFFF' : '#9CA3AF',
+                    }}
+                    className="rounded-md px-2.5 py-1 text-xs font-medium transition whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    SERP &amp; Social Preview
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewTab('seo-analyzer')}
+                    style={{
+                      backgroundColor: viewTab === 'seo-analyzer' ? '#6D28D9' : 'transparent',
+                      color: viewTab === 'seo-analyzer' ? '#FFFFFF' : '#9CA3AF',
+                    }}
+                    className="rounded-md px-2.5 py-1 text-xs font-medium transition whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    SEO Score &amp; Density
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewTab('external-publish')}
+                    style={{
+                      backgroundColor: viewTab === 'external-publish' ? '#6D28D9' : 'transparent',
+                      color: viewTab === 'external-publish' ? '#FFFFFF' : '#9CA3AF',
+                    }}
+                    className="rounded-md px-2.5 py-1 text-xs font-medium transition whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    WordPress &amp; Blogger
+                  </button>
+                </div>
+
+                {/* Primary Insert CTA */}
+                <button
+                  type="button"
+                  disabled={isPublishing}
+                  onClick={handlePrimaryInsertClick}
+                  title={
+                    workspaceStatus === 'empty'
+                      ? 'Optional: Creates a standalone React blog website inside NovaBuilder. Not needed for WordPress or Blogger.'
+                      : 'Insert or update this post inside the active NovaBuilder blog project.'
+                  }
+                  style={{ background: 'linear-gradient(90deg, #6D28D9 0%, #7C3AED 100%)' }}
+                  className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold text-white shadow-md hover:opacity-95 disabled:opacity-60 transition whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {isPublishing ? <Loader2 size={14} className="animate-spin" /> : <Rocket size={14} />}
+                  <span>
+                    {workspaceStatus === 'empty'
+                      ? 'Launch Blog Site'
+                      : activeDraft.publishedToProject
+                        ? 'Update Post in Blog Site'
+                        : 'Insert into Blog Site'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onClose}
+                  aria-label="Close Blog Studio"
+                  style={{ backgroundColor: 'transparent' }}
+                  className="rounded-lg p-1.5 text-gray-400 hover:bg-white/[0.08] hover:text-white transition shrink-0 cursor-pointer"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </header>
+
+            {/* Non-blog active project prompt */}
+            {showNonBlogPrompt && (
+              <div
+                role="alertdialog"
+                aria-label="Choose how to publish article"
+                className="border-b border-purple-500/35 bg-[#191335] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3"
+              >
+                <div className="min-w-0">
+                  <p className="text-xs sm:text-sm font-semibold text-white">
+                    Your active workspace is not a Blog starter yet.
+                  </p>
+                  <p className="text-xs text-gray-300">
+                    Scaffold a standalone <span className="font-mono text-purple-300">/blog.html</span> +{' '}
+                    <span className="font-mono text-purple-300">src/data/blogPosts.ts</span> route inside this project,
+                    or launch a dedicated Editorial Blog site.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isPublishing}
+                    onClick={handleScaffoldBlogRoute}
+                    style={{ backgroundColor: '#6D28D9' }}
+                    className="rounded-lg px-3 py-1.5 text-xs font-semibold text-white hover:opacity-95 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Scaffold /blog Route in Current Project
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isPublishing}
+                    onClick={handleLaunchNewBlogSite}
+                    style={{ backgroundColor: '#1A1630' }}
+                    className="rounded-lg border border-purple-400/35 px-3 py-1.5 text-xs font-semibold text-purple-200 hover:bg-purple-500/20 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Launch New Editorial Blog Site
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowNonBlogPrompt(false)}
+                    style={{ backgroundColor: 'transparent' }}
+                    className="rounded-lg px-2.5 py-1.5 text-xs text-gray-400 hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Main Split Body */}
+            <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[340px_1fr] overflow-hidden">
+              {/* Left Rail: Brief & SEO Configuration */}
+              <aside className="border-b lg:border-b-0 lg:border-r border-white/[0.08] bg-[#100D22] overflow-y-auto modern-scrollbar p-4 space-y-4">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-purple-300">Article Brief</h2>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      document.dispatchEvent(new CustomEvent('open-models', { detail: { section: 'cloud' } }));
+                    }}
+                    style={{ backgroundColor: 'transparent' }}
+                    className="text-[11px] text-purple-300 hover:text-purple-200 underline-offset-2 hover:underline whitespace-nowrap cursor-pointer"
+                  >
+                    Configure Keys
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label htmlFor="blog-provider-select" className="block text-xs font-medium text-gray-300 mb-1">
+                      AI Provider
+                    </label>
+                    <select
+                      id="blog-provider-select"
+                      value={selectedProviderName}
+                      onChange={(e) => {
+                        const nextProvider = e.target.value;
+                        const meta = PROVIDER_LIST.find((p) => p.name === nextProvider);
+
+                        const nextModel =
+                          meta?.staticModels?.[0]?.name || (nextProvider === 'Ollama' ? 'qwen3.5:4b' : 'local-model');
+                        setSelectedProviderName(nextProvider);
+                        setSelectedModelName(nextModel);
+                        persistBlogLlmSelection(nextProvider, nextModel);
+                        setAiError(null);
+                      }}
+                      className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-2 py-1.5 text-xs text-gray-100 focus:border-purple-500/60 focus:outline-none"
+                    >
+                      {PROVIDER_LIST.map((prov) => (
+                        <option key={prov.name} value={prov.name}>
+                          {prov.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="blog-model-select" className="block text-xs font-medium text-gray-300 mb-1">
+                      Model
+                    </label>
+                    <select
+                      id="blog-model-select"
+                      value={selectedModelName}
+                      onChange={(e) => {
+                        const nextModel = e.target.value;
+                        setSelectedModelName(nextModel);
+                        persistBlogLlmSelection(selectedProviderName, nextModel);
+                        setAiError(null);
+                      }}
+                      className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-2 py-1.5 text-xs text-gray-100 focus:border-purple-500/60 focus:outline-none"
+                    >
+                      {availableModelsForProvider.map((m) => (
+                        <option key={m} value={m}>
+                          {m}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label htmlFor="blog-topic-input" className="block text-xs font-medium text-gray-300 mb-1.5">
+                    Topic or Working Prompt
+                  </label>
+                  <textarea
+                    id="blog-topic-input"
+                    rows={3}
+                    value={activeDraft.topic}
+                    onChange={(e) => updateActiveDraft({ topic: e.target.value })}
+                    placeholder="e.g., How small product teams ship fast with local-first AI workflows..."
+                    className="w-full rounded-xl border border-white/[0.1] bg-[#0B0918] px-3 py-2 text-xs text-gray-100 placeholder-gray-500 focus:border-purple-500/60 focus:outline-none resize-none"
+                  />
+                </div>
+
+                {/* Output Language + Tone */}
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label htmlFor="blog-language-select" className="block text-xs font-medium text-gray-300 mb-1.5">
+                      Output Language
+                    </label>
+                    <select
+                      id="blog-language-select"
+                      value={activeDraft.language}
+                      onChange={(e) => updateActiveDraft({ language: e.target.value as BlogLanguage })}
+                      className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-2.5 py-2 text-xs text-gray-100 focus:border-purple-500/60 focus:outline-none"
+                    >
+                      {BLOG_LANGUAGES.map((lang) => (
+                        <option key={lang} value={lang}>
+                          {lang}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label htmlFor="blog-tone-select" className="block text-xs font-medium text-gray-300 mb-1.5">
+                      Tone
+                    </label>
+                    <select
+                      id="blog-tone-select"
+                      value={activeDraft.tone}
+                      onChange={(e) => updateActiveDraft({ tone: e.target.value as BlogTone })}
+                      className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-2.5 py-2 text-xs text-gray-100 focus:border-purple-500/60 focus:outline-none"
+                    >
+                      {BLOG_TONES.map((tone) => (
+                        <option key={tone} value={tone}>
+                          {tone}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                {/* Word Count / Length Control */}
+                <div>
+                  <span className="block text-xs font-medium text-gray-300 mb-1.5">Target Length</span>
+                  <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-white/[0.08] bg-[#0B0918] p-1">
+                    {BLOG_LENGTH_OPTIONS.map((opt) => {
+                      const active = activeDraft.targetLength === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => updateActiveDraft({ targetLength: opt.id as BlogLength })}
+                          style={{
+                            backgroundColor: active ? '#6D28D9' : 'transparent',
+                            color: active ? '#FFFFFF' : '#9CA3AF',
+                          }}
+                          className="rounded-lg px-2 py-1.5 text-center transition cursor-pointer"
+                        >
+                          <div className="text-[11px] font-semibold whitespace-nowrap">{opt.label}</div>
+                          <div className="text-[10px] opacity-80 whitespace-nowrap">{opt.targetWords}</div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <label htmlFor="blog-audience-input" className="block text-xs font-medium text-gray-300 mb-1.5">
+                    Target Audience
+                  </label>
+                  <input
+                    id="blog-audience-input"
+                    type="text"
+                    value={activeDraft.audience}
+                    onChange={(e) => updateActiveDraft({ audience: e.target.value })}
+                    placeholder="e.g., SaaS founders & product engineers"
+                    className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-2 text-xs text-gray-100 placeholder-gray-500 focus:border-purple-500/60 focus:outline-none"
+                  />
+                </div>
+
+                {/* Category & Author */}
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label htmlFor="blog-category-input" className="block text-xs font-medium text-gray-300 mb-1.5">
+                      Category
+                    </label>
+                    <input
+                      id="blog-category-input"
+                      type="text"
+                      value={activeDraft.category}
+                      onChange={(e) => updateActiveDraft({ category: e.target.value })}
+                      placeholder="Guides"
+                      className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-2.5 py-2 text-xs text-gray-100 placeholder-gray-500 focus:border-purple-500/60 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="blog-author-input" className="block text-xs font-medium text-gray-300 mb-1.5">
+                      Author
+                    </label>
+                    <input
+                      id="blog-author-input"
+                      type="text"
+                      value={activeDraft.author}
+                      onChange={(e) => updateActiveDraft({ author: e.target.value })}
+                      placeholder="NovaBuilder Editorial"
+                      className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-2.5 py-2 text-xs text-gray-100 placeholder-gray-500 focus:border-purple-500/60 focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                {/* Cover Image: Custom Upload + Editable URL + Presets */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="blog-cover-input" className="text-xs font-medium text-gray-300">
+                      Cover Image URL
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={coverUploadBusy}
+                        onClick={() => coverFileInputRef.current?.click()}
+                        style={{ backgroundColor: '#1A1630' }}
+                        className="inline-flex items-center gap-1 rounded-md border border-purple-400/30 px-2 py-0.5 text-[11px] font-medium text-purple-200 hover:border-purple-400/60 hover:text-white disabled:opacity-60 cursor-pointer"
+                      >
+                        {coverUploadBusy ? <Loader2 size={11} className="animate-spin" /> : <Upload size={11} />}
+                        <span>Upload Image</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCoverUploadError(null);
+                          updateActiveDraft({
+                            coverImage: getDefaultCoverImage(
+                              `${activeDraft.slug}-${Date.now().toString(36).slice(-3)}`,
+                            ),
+                          });
+                        }}
+                        style={{ backgroundColor: 'transparent' }}
+                        className="inline-flex items-center gap-1 text-[11px] text-purple-300 hover:text-purple-200 cursor-pointer"
+                      >
+                        <RefreshCw size={11} />
+                        <span>New Seed</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <input
+                    ref={coverFileInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
+                    aria-label="Upload custom cover image"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      void handleCoverFileSelect(file);
+                    }}
+                  />
+
+                  {isUploadedCover && (
+                    <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-400/30 bg-emerald-950/25 px-2.5 py-1.5 text-[11px] text-emerald-200">
+                      <span className="truncate">Custom image uploaded</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCoverUploadError(null);
+                          updateActiveDraft({ coverImage: '' });
+                        }}
+                        style={{ backgroundColor: 'transparent' }}
+                        className="text-[11px] font-medium text-emerald-100 underline-offset-2 hover:underline shrink-0 cursor-pointer"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      id="blog-cover-input"
+                      type="text"
+                      inputMode="url"
+                      spellCheck={false}
+                      value={isUploadedCover ? '' : activeDraft.coverImage}
+                      onChange={(e) => {
+                        setCoverUploadError(null);
+                        updateActiveDraft({ coverImage: e.target.value });
+                      }}
+                      placeholder={
+                        isUploadedCover
+                          ? 'Custom image active — paste or type any URL to switch...'
+                          : 'https://example.com/your-cover.jpg'
+                      }
+                      className="flex-1 min-w-0 rounded-lg border border-white/[0.1] bg-[#0B0918] px-2.5 py-2 text-xs text-gray-100 placeholder-gray-500 focus:border-purple-500/60 focus:outline-none"
+                    />
+                    {!isUploadedCover && activeDraft.coverImage.trim() && (
+                      <button
+                        type="button"
+                        aria-label="Clear cover image URL"
+                        title="Clear URL"
+                        onClick={() => {
+                          setCoverUploadError(null);
+                          updateActiveDraft({ coverImage: '' });
+                        }}
+                        style={{ backgroundColor: '#1A1630' }}
+                        className="inline-flex items-center justify-center rounded-lg border border-white/[0.1] px-2 py-2 text-gray-400 hover:border-purple-400/45 hover:text-white shrink-0 cursor-pointer"
+                      >
+                        <X size={12} />
+                      </button>
+                    )}
+                  </div>
+
+                  {coverUploadError && (
+                    <p role="alert" className="text-[11px] text-rose-300">
+                      {coverUploadError}
+                    </p>
+                  )}
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {CURATED_COVER_PRESETS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => {
+                          setCoverUploadError(null);
+                          updateActiveDraft({ coverImage: preset.url });
+                        }}
+                        style={{
+                          backgroundColor:
+                            activeDraft.coverImage === preset.url ? 'rgba(124, 58, 237, 0.25)' : '#0B0918',
+                        }}
+                        className="rounded-md border border-white/[0.1] px-2 py-1 text-[10px] text-gray-300 hover:border-purple-400/40 whitespace-nowrap cursor-pointer"
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={(e) => {
+                      e.preventDefault();
+
+                      const droppedFile = e.dataTransfer.files?.[0];
+                      void handleCoverFileSelect(droppedFile);
+                    }}
+                    className="relative h-24 w-full overflow-hidden rounded-xl border border-white/[0.08] bg-[#17132D]"
+                  >
+                    {!coverImageError && !hasInvalidNonEmptyCover && resolvedCoverUrl ? (
+                      <img
+                        src={resolvedCoverUrl}
+                        alt={activeDraft.title || 'Article cover preview'}
+                        referrerPolicy="no-referrer"
+                        onError={() => setCoverImageError(true)}
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <div className="flex h-full w-full flex-col items-center justify-center gap-1 bg-gradient-to-br from-[#23194B] to-[#120E28] px-3 text-center">
+                        <ImageIcon size={16} className="text-purple-300" />
+                        <span className="text-[11px] text-gray-300 truncate max-w-full">
+                          {hasInvalidNonEmptyCover || coverImageError
+                            ? 'Check cover URL or upload a custom image'
+                            : `${activeDraft.category} · ${activeDraft.title || 'Cover Fallback'}`}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Focus Keywords */}
+                <div className="space-y-2">
+                  <label htmlFor="blog-keyword-input" className="block text-xs font-medium text-gray-300">
+                    Focus SEO Keywords
+                  </label>
+                  <div className="flex gap-1.5">
+                    <input
+                      id="blog-keyword-input"
+                      type="text"
+                      value={keywordInput}
+                      onChange={(e) => setKeywordInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleAddKeyword();
+                        }
+                      }}
+                      placeholder="Add keyword & press Enter"
+                      className="flex-1 rounded-lg border border-white/[0.1] bg-[#0B0918] px-2.5 py-1.5 text-xs text-gray-100 placeholder-gray-500 focus:border-purple-500/60 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleAddKeyword}
+                      style={{ backgroundColor: '#1A1630' }}
+                      className="rounded-lg border border-white/[0.1] px-2.5 py-1.5 text-xs text-gray-200 hover:border-purple-400/40 whitespace-nowrap cursor-pointer"
+                    >
+                      Add
+                    </button>
+                  </div>
+                  {activeDraft.keywords.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {activeDraft.keywords.map((kw) => (
+                        <button
+                          key={kw}
+                          type="button"
+                          onClick={() => handleRemoveKeyword(kw)}
+                          title={`Remove "${kw}"`}
+                          style={{ backgroundColor: '#191433' }}
+                          className="inline-flex items-center gap-1 rounded-md border border-purple-400/25 px-2 py-0.5 text-[11px] text-purple-200 hover:border-rose-400/40 hover:text-rose-200 cursor-pointer"
+                        >
+                          <span>{kw}</span>
+                          <X size={10} />
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* AI Generation Actions */}
+                <div className="pt-2 space-y-2 border-t border-white/[0.08]">
+                  <button
+                    type="button"
+                    disabled={isGenerating !== null}
+                    onClick={handleGenerateFullArticle}
+                    style={{ background: 'linear-gradient(90deg, #6D28D9 0%, #7C3AED 100%)' }}
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold text-white shadow-lg hover:opacity-95 disabled:opacity-60 transition cursor-pointer"
+                  >
+                    {isGenerating === 'full' ? <Loader2 size={15} className="animate-spin" /> : <Sparkles size={15} />}
+                    <span>{isGenerating === 'full' ? 'Writing Full Article...' : 'Generate Full Article'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isGenerating !== null}
+                    onClick={handleGenerateOutline}
+                    style={{ backgroundColor: '#1A1630' }}
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-white/[0.1] px-4 py-2 text-xs font-medium text-gray-200 hover:border-purple-400/45 hover:text-white disabled:opacity-60 transition cursor-pointer"
+                  >
+                    {isGenerating === 'outline' ? (
+                      <Loader2 size={14} className="animate-spin" />
+                    ) : (
+                      <Wand2 size={14} className="text-purple-300" />
+                    )}
+                    <span>{isGenerating === 'outline' ? 'Generating Outline...' : 'Generate Outline & SEO'}</span>
+                  </button>
+
+                  {aiError && (
+                    <div
+                      role="alert"
+                      className="rounded-xl border border-amber-500/35 bg-amber-950/30 p-3 text-xs text-amber-200 space-y-2"
+                    >
+                      <p className="leading-relaxed">{aiError}</p>
+                      <div className="grid grid-cols-1 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={handleUseOfflineStarter}
+                          style={{ backgroundColor: '#2A214A' }}
+                          className="w-full rounded-lg border border-purple-400/35 px-2.5 py-1.5 text-[11px] font-semibold text-purple-100 hover:bg-purple-600/30 cursor-pointer"
+                        >
+                          Create Structured Starter Offline
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            document.dispatchEvent(new CustomEvent('open-models', { detail: { section: 'cloud' } }))
+                          }
+                          style={{ backgroundColor: '#1A1630' }}
+                          className="w-full rounded-lg border border-white/[0.12] px-2.5 py-1.5 text-[11px] font-medium text-gray-200 hover:border-purple-400/40 cursor-pointer"
+                        >
+                          Add API Key in Models &amp; Providers
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </aside>
+
+              {/* Right Workspace: Editor or SERP/Social Preview */}
+              <main className="flex flex-col min-h-0 overflow-hidden bg-[#0B0918]">
+                {/* Unboxed Tabular Metrics Bar */}
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] bg-[#0F0C20] px-5 py-2.5 text-xs text-gray-300 font-mono tabular-nums">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <span>{metrics.wordCount} words</span>
+                    <span className="text-gray-600">·</span>
+                    <span>{metrics.readingMinutes} min read</span>
+                    <span className="text-gray-600">·</span>
+                    <span>{metrics.headingCount} sections</span>
+                    <span className="text-gray-600">·</span>
+                    <span className={metrics.metaTitleLength > 60 ? 'text-amber-300' : 'text-gray-300'}>
+                      Meta Title {metrics.metaTitleLength}/60
+                    </span>
+                    <span className="text-gray-600">·</span>
+                    <span className={metrics.metaDescriptionLength > 160 ? 'text-amber-300' : 'text-gray-300'}>
+                      Meta Desc {metrics.metaDescriptionLength}/160
+                    </span>
+                    {activeDraft.keywords.length > 0 && (
+                      <>
+                        <span className="text-gray-600">·</span>
+                        <span>
+                          Keywords {metrics.keywordMatches}/{activeDraft.keywords.length}
+                        </span>
+                      </>
+                    )}
+                    <span className="text-gray-600">·</span>
+                    <button
+                      type="button"
+                      onClick={() => setViewTab('seo-analyzer')}
+                      style={{ backgroundColor: 'transparent' }}
+                      className={`font-mono tabular-nums hover:underline underline-offset-2 cursor-pointer ${
+                        seoAnalysis.grade === 'Strong'
+                          ? 'text-emerald-300'
+                          : seoAnalysis.grade === 'Fair'
+                            ? 'text-amber-300'
+                            : 'text-rose-300'
+                      }`}
+                    >
+                      SEO {seoAnalysis.score}/100 ({seoAnalysis.grade})
+                    </button>
+                  </div>
+
+                  {activeDraft.publishedToProject && (
+                    <span className="text-[11px] text-emerald-300 font-sans">
+                      Published to /{activeDraft.publishedToProject.slug}
+                    </span>
+                  )}
+                </div>
+
+                {viewTab === 'editor' && (
+                  <div className="flex-1 overflow-y-auto modern-scrollbar p-5 space-y-5">
+                    {/* Title + Slug + SEO Meta Section */}
+                    <section className="rounded-2xl border border-white/[0.08] bg-[#130F28] p-4 space-y-3.5">
+                      <div>
+                        <label
+                          htmlFor="blog-title-input"
+                          className="block text-[11px] uppercase tracking-wider text-gray-400 mb-1"
+                        >
+                          Article Title (H1)
+                        </label>
+                        <input
+                          id="blog-title-input"
+                          type="text"
+                          value={activeDraft.title}
+                          onChange={(e) => {
+                            const nextTitle = e.target.value;
+                            updateActiveDraft({
+                              title: nextTitle,
+                              slug: slugifyTitle(nextTitle),
+                            });
+                          }}
+                          placeholder="Enter compelling article headline..."
+                          className="w-full rounded-xl border border-white/[0.1] bg-[#0B0918] px-3.5 py-2.5 text-base font-semibold text-white placeholder-gray-500 focus:border-purple-500/60 focus:outline-none"
+                        />
+                      </div>
+
+                      {activeDraft.titleSuggestions.length > 0 && (
+                        <div className="space-y-1.5">
+                          <span className="text-[11px] text-purple-300">AI Title Alternatives (click to apply):</span>
+                          <div className="flex flex-wrap gap-1.5">
+                            {activeDraft.titleSuggestions.map((alt) => (
+                              <button
+                                key={alt}
+                                type="button"
+                                onClick={() =>
+                                  updateActiveDraft({
+                                    title: alt,
+                                    slug: slugifyTitle(alt),
+                                    metaTitle: alt.slice(0, 60),
+                                  })
+                                }
+                                style={{ backgroundColor: '#1A1630' }}
+                                className="rounded-lg border border-white/[0.1] px-2.5 py-1 text-left text-xs text-gray-200 hover:border-purple-400/50 hover:text-white transition cursor-pointer"
+                              >
+                                {alt}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        <div>
+                          <label htmlFor="blog-slug-input" className="block text-xs text-gray-300 mb-1">
+                            URL Slug
+                          </label>
+                          <input
+                            id="blog-slug-input"
+                            type="text"
+                            value={activeDraft.slug}
+                            onChange={(e) => updateActiveDraft({ slug: slugifyTitle(e.target.value) })}
+                            className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-1.5 font-mono text-xs text-purple-200 focus:border-purple-500/60 focus:outline-none"
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor="blog-meta-title-input" className="block text-xs text-gray-300 mb-1">
+                            SEO Meta Title
+                          </label>
+                          <input
+                            id="blog-meta-title-input"
+                            type="text"
+                            value={activeDraft.metaTitle}
+                            onChange={(e) => updateActiveDraft({ metaTitle: e.target.value })}
+                            placeholder="<= 60 characters for Google SERP"
+                            className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-1.5 text-xs text-gray-100 placeholder-gray-500 focus:border-purple-500/60 focus:outline-none"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        <div>
+                          <label htmlFor="blog-excerpt-input" className="block text-xs text-gray-300 mb-1">
+                            Article Excerpt / Lead Summary
+                          </label>
+                          <textarea
+                            id="blog-excerpt-input"
+                            rows={2}
+                            value={activeDraft.excerpt}
+                            onChange={(e) => updateActiveDraft({ excerpt: e.target.value })}
+                            placeholder="Concise 1-2 sentence hook for blog cards and readers..."
+                            className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-1.5 text-xs text-gray-100 placeholder-gray-500 focus:border-purple-500/60 focus:outline-none resize-none"
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor="blog-meta-desc-input" className="block text-xs text-gray-300 mb-1">
+                            SEO Meta Description
+                          </label>
+                          <textarea
+                            id="blog-meta-desc-input"
+                            rows={2}
+                            value={activeDraft.metaDescription}
+                            onChange={(e) => updateActiveDraft({ metaDescription: e.target.value })}
+                            placeholder="135-160 character search snippet..."
+                            className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-1.5 text-xs text-gray-100 placeholder-gray-500 focus:border-purple-500/60 focus:outline-none resize-none"
+                          />
+                        </div>
+                      </div>
+                    </section>
+
+                    {/* Toolbar: Sections, Takeaways, FAQ, Exports */}
+                    <div className="space-y-2">
+                      <div className="text-[11px] font-medium text-gray-400">
+                        Article Body Sections — add headings &amp; paragraphs manually, or click Generate Full Article
+                        on the left
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={handleAddBlankSection}
+                            style={{ backgroundColor: '#1A1630' }}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] px-3 py-1.5 text-xs font-medium text-gray-200 hover:border-purple-400/45 hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            <Plus size={13} />
+                            <span>Add Paragraph Section</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isGenerating !== null}
+                            onClick={() => void handleAppendStructuredBlock('takeaways')}
+                            style={{ backgroundColor: '#1A1630' }}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] px-3 py-1.5 text-xs font-medium text-purple-200 hover:border-purple-400/45 hover:text-white disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            {isGenerating === 'takeaways' ? (
+                              <Loader2 size={13} className="animate-spin" />
+                            ) : (
+                              <ListChecks size={13} />
+                            )}
+                            <span>+ Key Takeaways</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isGenerating !== null}
+                            onClick={() => void handleAppendStructuredBlock('faq')}
+                            style={{ backgroundColor: '#1A1630' }}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] px-3 py-1.5 text-xs font-medium text-purple-200 hover:border-purple-400/45 hover:text-white disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            {isGenerating === 'faq' ? (
+                              <Loader2 size={13} className="animate-spin" />
+                            ) : (
+                              <HelpCircle size={13} />
+                            )}
+                            <span>+ FAQ Section</span>
+                          </button>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void handleCopy('md')}
+                            style={{ backgroundColor: '#1A1630' }}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] px-2.5 py-1.5 text-xs text-gray-200 hover:border-purple-400/45 whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            {copiedFormat === 'md' ? (
+                              <Check size={13} className="text-emerald-400" />
+                            ) : (
+                              <Copy size={13} />
+                            )}
+                            <span>Copy Markdown</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopy('html')}
+                            style={{ backgroundColor: '#1A1630' }}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] px-2.5 py-1.5 text-xs text-gray-200 hover:border-purple-400/45 whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            {copiedFormat === 'html' ? (
+                              <Check size={13} className="text-emerald-400" />
+                            ) : (
+                              <FileCode2 size={13} />
+                            )}
+                            <span>Copy HTML</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleDownloadMarkdown}
+                            style={{ backgroundColor: '#1A1630' }}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] px-2.5 py-1.5 text-xs text-gray-200 hover:border-purple-400/45 whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            <Download size={13} />
+                            <span>Download .md</span>
+                          </button>
+                          {workspaceStatus !== 'empty' && (
+                            <button
+                              type="button"
+                              disabled={isPublishing}
+                              onClick={handleLaunchNewBlogSite}
+                              style={{ backgroundColor: '#1A1630' }}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-purple-500/35 px-2.5 py-1.5 text-xs text-purple-200 hover:bg-purple-500/20 whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              <ExternalLink size={13} />
+                              <span>New Blog Site</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Structured Sections List */}
+                    {activeDraft.sections.length === 0 ? (
+                      <div className="rounded-2xl border border-dashed border-white/[0.15] bg-[#110E24] p-8 text-center space-y-3">
+                        <p className="text-sm font-medium text-gray-200">
+                          No article paragraph sections yet. Enter a topic on the left and click Generate Full Article.
+                        </p>
+                        <p className="text-xs text-gray-400">
+                          Or write manually right now by adding a paragraph section, Key Takeaways, or FAQ block.
+                        </p>
+                        <div className="pt-1">
+                          <button
+                            type="button"
+                            onClick={handleAddBlankSection}
+                            style={{ backgroundColor: '#1A1630' }}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-purple-400/35 px-3.5 py-2 text-xs font-semibold text-purple-100 hover:bg-purple-600/30 cursor-pointer"
+                          >
+                            <Plus size={13} />
+                            <span>Write First Paragraph Section</span>
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="space-y-4 pb-4">
+                        {activeDraft.sections.map((section, index) => {
+                          const isRewriting = rewritingSectionId === section.id;
+                          const isCustomOpen = customInstructionTarget === section.id;
+
+                          return (
+                            <article
+                              key={section.id}
+                              className="rounded-2xl border border-white/[0.08] bg-[#130F28] p-4 space-y-3"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-1 items-center gap-2 min-w-[200px]">
+                                  <span className="font-mono text-xs text-purple-300 tabular-nums shrink-0">
+                                    H2 · {index + 1}
+                                  </span>
+                                  {section.kind && section.kind !== 'standard' && (
+                                    <span className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300 shrink-0">
+                                      {section.kind === 'takeaways' ? 'Key Takeaways' : 'FAQ'}
+                                    </span>
+                                  )}
+                                  <input
+                                    type="text"
+                                    aria-label={`Section ${index + 1} heading`}
+                                    value={section.heading}
+                                    onChange={(e) => handleUpdateSection(section.id, { heading: e.target.value })}
+                                    className="flex-1 rounded-lg border border-white/[0.08] bg-[#0B0918] px-3 py-1.5 text-sm font-semibold text-white focus:border-purple-500/60 focus:outline-none"
+                                  />
+                                </div>
+
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={index === 0}
+                                    onClick={() => handleMoveSection(index, -1)}
+                                    title="Move section up"
+                                    style={{ backgroundColor: 'transparent' }}
+                                    className="rounded-lg p-1.5 text-gray-400 hover:bg-white/[0.08] hover:text-white disabled:opacity-30 cursor-pointer"
+                                  >
+                                    <ArrowUp size={13} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={index === activeDraft.sections.length - 1}
+                                    onClick={() => handleMoveSection(index, 1)}
+                                    title="Move section down"
+                                    style={{ backgroundColor: 'transparent' }}
+                                    className="rounded-lg p-1.5 text-gray-400 hover:bg-white/[0.08] hover:text-white disabled:opacity-30 cursor-pointer"
+                                  >
+                                    <ArrowDown size={13} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteSection(section.id)}
+                                    title="Remove section"
+                                    style={{ backgroundColor: 'transparent' }}
+                                    className="rounded-lg p-1.5 text-gray-400 hover:bg-rose-500/15 hover:text-rose-300 cursor-pointer"
+                                  >
+                                    <Trash2 size={13} />
+                                  </button>
+                                </div>
+                              </div>
+
+                              <textarea
+                                rows={5}
+                                aria-label={`Section ${index + 1} body`}
+                                value={section.body}
+                                onChange={(e) => handleUpdateSection(section.id, { body: e.target.value })}
+                                placeholder="Write or generate section markdown..."
+                                className="w-full rounded-xl border border-white/[0.08] bg-[#0B0918] px-3.5 py-2.5 text-xs sm:text-sm leading-relaxed text-gray-100 placeholder-gray-500 focus:border-purple-500/60 focus:outline-none"
+                              />
+
+                              {/* Inline Section Rewrite Toolbar */}
+                              <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                                <span className="text-[11px] text-gray-400 mr-1">AI Polish:</span>
+                                {(
+                                  [
+                                    { id: 'expand', label: 'Expand' },
+                                    { id: 'shorten', label: 'Shorten' },
+                                    { id: 'clarify', label: 'Clarify' },
+                                    { id: 'seo', label: 'Boost SEO' },
+                                  ] as const
+                                ).map((act) => (
+                                  <button
+                                    key={act.id}
+                                    type="button"
+                                    disabled={isRewriting}
+                                    onClick={() => void handleRewriteSection(section, act.id)}
+                                    style={{ backgroundColor: '#1A1630' }}
+                                    className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] px-2.5 py-1 text-[11px] text-gray-200 hover:border-purple-400/45 hover:text-white disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                                  >
+                                    {isRewriting ? <Loader2 size={10} className="animate-spin" /> : null}
+                                    <span>{act.label}</span>
+                                  </button>
+                                ))}
+                                <button
+                                  type="button"
+                                  disabled={isRewriting}
+                                  onClick={() => setCustomInstructionTarget(isCustomOpen ? null : section.id)}
+                                  style={{ backgroundColor: isCustomOpen ? '#6D28D9' : '#1A1630' }}
+                                  className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] px-2.5 py-1 text-[11px] text-gray-200 hover:border-purple-400/45 whitespace-nowrap cursor-pointer"
+                                >
+                                  <span>Custom Instruction</span>
+                                </button>
+                              </div>
+
+                              {isCustomOpen && (
+                                <div className="flex flex-wrap gap-2 pt-1">
+                                  <input
+                                    type="text"
+                                    value={customInstructionText}
+                                    onChange={(e) => setCustomInstructionText(e.target.value)}
+                                    placeholder="e.g., Add a concrete code example and 2 bullet tips..."
+                                    className="flex-1 rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-1.5 text-xs text-white placeholder-gray-500 focus:border-purple-500/60 focus:outline-none"
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={isRewriting || !customInstructionText.trim()}
+                                    onClick={() => void handleRewriteSection(section, 'custom', customInstructionText)}
+                                    style={{ backgroundColor: '#6D28D9' }}
+                                    className="rounded-lg px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                                  >
+                                    Apply Rewrite
+                                  </button>
+                                </div>
+                              )}
+                            </article>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {viewTab === 'seo-preview' && (
+                  <div className="flex-1 overflow-y-auto modern-scrollbar p-5 space-y-6">
+                    <section className="rounded-2xl border border-white/[0.08] bg-[#130F28] p-5 space-y-3">
+                      <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-purple-300">
+                        <Search size={14} />
+                        <span>Live Google Search Result Preview</span>
+                      </div>
+
+                      <div className="rounded-xl border border-white/[0.08] bg-[#0B0918] p-5 max-w-2xl space-y-1.5">
+                        <div className="flex items-center gap-2 text-xs text-gray-300">
+                          <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#1A1630] border border-white/10">
+                            <Globe size={12} className="text-purple-300" />
+                          </span>
+                          <div>
+                            <div className="text-xs font-medium text-gray-200">
+                              {activeDraft.author || 'NovaBuilder Editorial'}
+                            </div>
+                            <div className="text-[11px] text-gray-400 font-mono">
+                              https://yourblog.com/blog/{slugifyTitle(activeDraft.slug || activeDraft.title)}
+                            </div>
+                          </div>
+                        </div>
+
+                        <h3 className="text-lg font-medium text-[#8AB4F8] leading-snug pt-1">
+                          {(activeDraft.metaTitle || activeDraft.title || 'Untitled Blog Article').slice(0, 65)}
+                        </h3>
+                        <p className="text-xs sm:text-sm text-gray-300 leading-relaxed">
+                          {(
+                            activeDraft.metaDescription ||
+                            activeDraft.excerpt ||
+                            'Add a meta description in the Article Editor to preview your Google search snippet.'
+                          ).slice(0, 165)}
+                        </p>
+                      </div>
+                    </section>
+
+                    <section className="rounded-2xl border border-white/[0.08] bg-[#130F28] p-5 space-y-3">
+                      <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-purple-300">
+                        <BookOpenText size={14} />
+                        <span>OpenGraph Social Share Preview</span>
+                      </div>
+
+                      <div className="max-w-xl overflow-hidden rounded-2xl border border-white/[0.1] bg-[#0B0918] shadow-xl">
+                        <div className="relative aspect-[1200/630] w-full bg-[#17132D] overflow-hidden">
+                          {!coverImageError && !hasInvalidNonEmptyCover && resolvedCoverUrl ? (
+                            <img
+                              src={resolvedCoverUrl}
+                              alt={activeDraft.title || 'Social share cover'}
+                              referrerPolicy="no-referrer"
+                              onError={() => setCoverImageError(true)}
+                              className="h-full w-full object-cover"
+                            />
+                          ) : (
+                            <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-gradient-to-br from-[#23194B] to-[#120E28] p-6 text-center">
+                              <ImageIcon size={24} className="text-purple-300" />
+                              <span className="text-sm font-semibold text-white">
+                                {activeDraft.title || 'Article Cover'}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                        <div className="p-4 space-y-1.5 border-t border-white/[0.08]">
+                          <div className="text-[11px] uppercase tracking-wider text-purple-300 font-medium">
+                            {activeDraft.category || 'Guides'} · {activeDraft.author || 'NovaBuilder Editorial'} ·{' '}
+                            {activeDraft.language}
+                          </div>
+                          <h4 className="text-base font-semibold text-white">
+                            {activeDraft.title || 'Untitled Blog Article'}
+                          </h4>
+                          <p className="text-xs text-gray-300 line-clamp-2">
+                            {activeDraft.excerpt || activeDraft.metaDescription || 'Article summary preview.'}
+                          </p>
+                        </div>
+                      </div>
+                    </section>
+                  </div>
+                )}
+
+                {viewTab === 'seo-analyzer' && (
+                  <SeoAnalyzerPanel
+                    analysis={seoAnalysis}
+                    onAddKeyword={(keyword) => {
+                      const clean = keyword.trim();
+
+                      if (clean && !activeDraft.keywords.some((k) => k.toLowerCase() === clean.toLowerCase())) {
+                        updateActiveDraft({ keywords: [...activeDraft.keywords, clean] });
+                      }
+                    }}
+                    onRemoveKeyword={handleRemoveKeyword}
+                    onJumpToEditor={() => setViewTab('editor')}
+                  />
+                )}
+
+                {viewTab === 'external-publish' && (
+                  <div className="flex-1 overflow-y-auto modern-scrollbar p-5 space-y-6">
+                    {isUploadedCover && (
+                      <div className="rounded-xl border border-amber-500/35 bg-amber-950/25 px-4 py-2.5 text-xs text-amber-200">
+                        Your custom uploaded cover image embeds cleanly into NovaBuilder Blog Sites and HTML exports.
+                        For WordPress and Blogger external publishing, switch Cover Image URL in the left rail to a
+                        public https:// image URL if you want it embedded remotely.
+                      </div>
+                    )}
+                    <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
+                      <section className="rounded-2xl border border-white/[0.08] bg-[#130F28] p-5 space-y-4">
+                        <div className="flex items-start justify-between gap-3">
+                          <div>
+                            <h3 className="text-sm font-semibold text-white">Publish to WordPress</h3>
+                            <p className="text-xs text-gray-400 mt-0.5">
+                              Upload directly via WordPress REST API (Application Password) or download a WXR import
+                              file.
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setGuidePlatform('wordpress');
+                                guideSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                              }}
+                              style={{ backgroundColor: 'transparent' }}
+                              className="text-xs text-purple-300 hover:text-purple-200 underline-offset-2 hover:underline whitespace-nowrap cursor-pointer"
+                            >
+                              Step Guide
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleDownloadWordPressXml}
+                              style={{ backgroundColor: '#1A1630' }}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] px-2.5 py-1.5 text-xs text-purple-200 hover:border-purple-400/45 whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              <Download size={13} />
+                              <span>WordPress .xml</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="space-y-3">
+                          <div>
+                            <label htmlFor="wp-site-url" className="block text-xs font-medium text-gray-300 mb-1">
+                              WordPress Site URL
+                            </label>
+                            <input
+                              id="wp-site-url"
+                              type="url"
+                              value={wpSiteUrl}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setWpSiteUrl(val);
+                                saveWordPressSitePrefs({ siteUrl: val, username: wpUsername });
+                              }}
+                              placeholder="https://yourwordpresssite.com"
+                              className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-2 text-xs text-white placeholder-gray-500 focus:border-purple-500/60 focus:outline-none"
+                            />
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <div>
+                              <label htmlFor="wp-username" className="block text-xs font-medium text-gray-300 mb-1">
+                                WordPress Username
+                              </label>
+                              <input
+                                id="wp-username"
+                                type="text"
+                                value={wpUsername}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setWpUsername(val);
+                                  saveWordPressSitePrefs({ siteUrl: wpSiteUrl, username: val });
+                                }}
+                                placeholder="admin"
+                                className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-2 text-xs text-white placeholder-gray-500 focus:border-purple-500/60 focus:outline-none"
+                              />
+                            </div>
+                            <div>
+                              <label htmlFor="wp-app-password" className="block text-xs font-medium text-gray-300 mb-1">
+                                Application Password
+                              </label>
+                              <input
+                                id="wp-app-password"
+                                type="password"
+                                autoComplete="off"
+                                value={wpAppPassword}
+                                onChange={(e) => setWpAppPassword(e.target.value)}
+                                placeholder="xxxx xxxx xxxx xxxx"
+                                className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-2 text-xs text-white placeholder-gray-500 focus:border-purple-500/60 focus:outline-none"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                            <select
+                              aria-label="WordPress publish status"
+                              value={wpStatus}
+                              onChange={(e) => setWpStatus(e.target.value === 'publish' ? 'publish' : 'draft')}
+                              className="rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-2 text-xs text-gray-100 focus:border-purple-500/60 focus:outline-none"
+                            >
+                              <option value="draft">Save as WordPress Draft</option>
+                              <option value="publish">Publish Live on WordPress</option>
+                            </select>
+
+                            <button
+                              type="button"
+                              disabled={wpBusy}
+                              onClick={() => void handlePublishWordPress()}
+                              style={{ background: 'linear-gradient(90deg, #6D28D9 0%, #7C3AED 100%)' }}
+                              className="inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold text-white hover:opacity-95 disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                            >
+                              {wpBusy ? <Loader2 size={13} className="animate-spin" /> : <Rocket size={13} />}
+                              <span>{wpBusy ? 'Uploading...' : 'Upload to WordPress'}</span>
+                            </button>
+                          </div>
+
+                          {wpError && (
+                            <p
+                              role="alert"
+                              className="rounded-lg border border-rose-500/35 bg-rose-950/30 p-2.5 text-xs text-rose-200"
+                            >
+                              {wpError}
+                            </p>
+                          )}
+
+                          {wpPublishedLink && (
+                            <div className="rounded-lg border border-emerald-500/35 bg-emerald-950/30 p-2.5 text-xs text-emerald-200 flex items-center justify-between gap-2">
+                              <span className="truncate">Uploaded to WordPress: {wpPublishedLink}</span>
+                            </div>
+                          )}
+
+                          <p className="text-[11px] text-gray-400">
+                            No Application Password? Click <span className="text-gray-200">WordPress .xml</span> above
+                            and upload in WordPress Dashboard → Tools → Import → WordPress.
+                          </p>
+                        </div>
+                      </section>
+
+                      <section className="rounded-2xl border border-white/[0.08] bg-[#130F28] p-5 space-y-4">
+                        <div className="flex items-start justify-between gap-3">
+                          <div>
+                            <h3 className="text-sm font-semibold text-white">Upload to Blogger</h3>
+                            <p className="text-xs text-gray-400 mt-0.5">
+                              Import instantly with a Blogger Atom XML file, copy HTML into Blogger editor, or push via
+                              Blogger API v3.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setGuidePlatform('blogger');
+                              guideSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                            }}
+                            style={{ backgroundColor: 'transparent' }}
+                            className="text-xs text-purple-300 hover:text-purple-200 underline-offset-2 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            Step Guide
+                          </button>
+                        </div>
+
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={handleDownloadBloggerXml}
+                            style={{ backgroundColor: '#1A1630' }}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-purple-400/35 px-3 py-2 text-xs font-semibold text-purple-100 hover:bg-purple-600/30 whitespace-nowrap cursor-pointer"
+                          >
+                            <Download size={13} />
+                            <span>Download Blogger .xml</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => void handleCopy('blogger-html')}
+                            style={{ backgroundColor: '#1A1630' }}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] px-3 py-2 text-xs font-medium text-gray-200 hover:border-purple-400/45 whitespace-nowrap cursor-pointer"
+                          >
+                            {copiedFormat === 'blogger-html' ? (
+                              <Check size={13} className="text-emerald-400" />
+                            ) : (
+                              <FileCode2 size={13} />
+                            )}
+                            <span>Copy Blogger Post HTML</span>
+                          </button>
+                        </div>
+
+                        <div className="border-t border-white/[0.08] pt-3 space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <p className="text-xs font-medium text-gray-200">
+                              Direct Blogger API v3 Posting Credentials &amp; Options
+                            </p>
+                          </div>
+
+                          <div className="space-y-3">
+                            <div>
+                              <label htmlFor="blogger-blog-id" className="block text-xs font-medium text-gray-300 mb-1">
+                                Blogger Blog ID {bloggerBlogName ? `(${bloggerBlogName})` : '(auto-saved)'}
+                              </label>
+                              <input
+                                id="blogger-blog-id"
+                                type="text"
+                                value={bloggerBlogId}
+                                onChange={(e) => setBloggerBlogId(e.target.value)}
+                                placeholder="e.g. 239995328102"
+                                className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-2 text-xs text-white placeholder-gray-500 focus:border-purple-500/60 focus:outline-none font-mono"
+                              />
+                            </div>
+
+                            <div>
+                              <label htmlFor="blogger-token" className="block text-xs font-medium text-gray-300 mb-1">
+                                Google OAuth Access Token
+                              </label>
+                              <input
+                                id="blogger-token"
+                                type="password"
+                                autoComplete="off"
+                                value={bloggerToken}
+                                onChange={(e) => setBloggerToken(e.target.value)}
+                                placeholder="ya29.a0..."
+                                className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-2 text-xs text-white placeholder-gray-500 focus:border-purple-500/60 focus:outline-none font-mono"
+                              />
+                            </div>
+
+                            <div>
+                              <label htmlFor="blogger-api-key" className="block text-xs font-medium text-gray-300 mb-1">
+                                Google Blogger API Key (Console Credentials)
+                              </label>
+                              <input
+                                id="blogger-api-key"
+                                type="password"
+                                autoComplete="off"
+                                value={bloggerApiKey}
+                                onChange={(e) => setBloggerApiKey(e.target.value)}
+                                placeholder="AIzaSy..."
+                                className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-2 text-xs text-white placeholder-gray-500 focus:border-purple-500/60 focus:outline-none font-mono"
+                              />
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                saveBloggerSitePrefs({
+                                  blogId: bloggerBlogId,
+                                  blogName: bloggerBlogName,
+                                  accessToken: bloggerToken,
+                                  apiKey: bloggerApiKey,
+                                });
+                                toast.success('Blogger credentials saved successfully!');
+                              }}
+                              style={{ backgroundColor: '#1A1630' }}
+                              className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-purple-400/40 px-3 py-2 text-xs font-semibold text-purple-200 hover:bg-purple-600/20 cursor-pointer"
+                            >
+                              Save Credentials
+                            </button>
+                          </div>
+
+                          {/* Posting Options Row */}
+                          <div className="flex flex-wrap items-center gap-3 text-xs text-gray-300">
+                            <label className="inline-flex items-center gap-2 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={bloggerIncludeCover}
+                                onChange={(e) => setBloggerIncludeCover(e.target.checked)}
+                                className="rounded border-white/20 bg-[#0B0918] text-purple-600 focus:ring-purple-500"
+                              />
+                              <span>Include Cover Image in Post</span>
+                            </label>
+
+                            {activeDraft.publishedToBlogger?.postId &&
+                              activeDraft.publishedToBlogger.blogId === bloggerBlogId.trim() && (
+                                <select
+                                  aria-label="Blogger post action"
+                                  value={bloggerPostAction}
+                                  onChange={(e) =>
+                                    setBloggerPostAction(e.target.value === 'create' ? 'create' : 'update')
+                                  }
+                                  className="rounded-lg border border-white/[0.1] bg-[#0B0918] px-2.5 py-1.5 text-xs text-purple-200 focus:border-purple-500/60 focus:outline-none"
+                                >
+                                  <option value="update">
+                                    Update Existing Post (#{activeDraft.publishedToBlogger.postId.slice(-6)})
+                                  </option>
+                                  <option value="create">Create as New Post</option>
+                                </select>
+                              )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <select
+                                aria-label="Blogger publish status"
+                                value={bloggerPublishMode}
+                                onChange={(e) => {
+                                  const next = e.target.value;
+                                  setBloggerPublishMode(next === 'publish' || next === 'schedule' ? next : 'draft');
+                                }}
+                                className="rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-2 text-xs text-gray-100 focus:border-purple-500/60 focus:outline-none"
+                              >
+                                <option value="draft">Save as Blogger Draft</option>
+                                <option value="publish">Publish Live on Blogger</option>
+                                <option value="schedule">Schedule Publish Date &amp; Time</option>
+                              </select>
+
+                              {bloggerPublishMode === 'schedule' && (
+                                <div className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#0B0918] px-2.5 py-1.5">
+                                  <Calendar size={12} className="text-purple-300 shrink-0" />
+                                  <input
+                                    type="datetime-local"
+                                    aria-label="Schedule publish date and time"
+                                    value={bloggerScheduledAt}
+                                    onChange={(e) => setBloggerScheduledAt(e.target.value)}
+                                    className="bg-transparent text-xs text-gray-100 focus:outline-none"
+                                  />
+                                </div>
+                              )}
+                            </div>
+
+                            <button
+                              type="button"
+                              disabled={bloggerBusy}
+                              onClick={() => void handlePublishBlogger()}
+                              style={{ background: 'linear-gradient(90deg, #6D28D9 0%, #7C3AED 100%)' }}
+                              className="inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold text-white hover:opacity-95 disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                            >
+                              {bloggerBusy ? <Loader2 size={13} className="animate-spin" /> : <Rocket size={13} />}
+                              <span>
+                                {bloggerBusy
+                                  ? 'Uploading...'
+                                  : bloggerPostAction === 'update' &&
+                                      activeDraft.publishedToBlogger?.blogId === bloggerBlogId.trim()
+                                    ? 'Update on Blogger'
+                                    : 'Upload to Blogger'}
+                              </span>
+                            </button>
+                          </div>
+
+                          {bloggerError && (
+                            <p
+                              role="alert"
+                              className="rounded-lg border border-rose-500/35 bg-rose-950/30 p-2.5 text-xs text-rose-200"
+                            >
+                              {bloggerError}
+                            </p>
+                          )}
+
+                          {bloggerPublishedUrl && (
+                            <div className="rounded-lg border border-emerald-500/35 bg-emerald-950/30 p-2.5 text-xs text-emerald-200 truncate">
+                              Uploaded to Blogger: {bloggerPublishedUrl}
+                            </div>
+                          )}
+
+                          <p className="text-[11px] text-gray-400">
+                            Quickest offline method: click <span className="text-gray-200">Download Blogger .xml</span>{' '}
+                            and import it under Blogger Settings → Manage blog → Import content.
+                          </p>
+                        </div>
+                      </section>
+                    </div>
+
+                    <div ref={guideSectionRef}>
+                      <PublishGuideSection activePlatform={guidePlatform} onPlatformChange={setGuidePlatform} />
+                    </div>
+                  </div>
+                )}
+              </main>
+            </div>
+          </RadixDialog.Content>
+        </div>
+      </RadixDialog.Portal>
+    </RadixDialog.Root>
+  );
+}
