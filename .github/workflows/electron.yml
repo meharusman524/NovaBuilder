@@ -60,12 +60,22 @@ jobs:
 
       - name: Install dependencies
         shell: bash
+        env:
+          npm_config_node_linker: hoisted
         run: |
           if [ -f pnpm-lock.yaml ]; then
-            pnpm install --frozen-lockfile
+            pnpm install --frozen-lockfile --config.node-linker=hoisted
           else
-            pnpm install --no-frozen-lockfile
+            pnpm install --no-frozen-lockfile --config.node-linker=hoisted
           fi
+
+      - name: Install Electron desktop dependencies
+        shell: bash
+        env:
+          npm_config_node_linker: hoisted
+        run: |
+          pnpm add --config.node-linker=hoisted electron-log@^5 electron-store@^10 electron-updater@^6
+          pnpm add -D --config.node-linker=hoisted electron@^35 electron-builder@^26
 
       # Install Linux dependencies
       - name: Install Linux dependencies
@@ -79,6 +89,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NODE_OPTIONS: "--max_old_space_size=4096"
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: |
           if [ "$RUNNER_OS" == "Windows" ]; then
             pnpm run electron:build:win --publish never
@@ -102,8 +113,23 @@ jobs:
             exit 1
           fi
 
+      - name: Upload desktop artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-${{ matrix.os }}
+          path: |
+            dist/*.exe
+            dist/*.dmg
+            dist/*.deb
+            dist/*.rpm
+            dist/*.AppImage
+            dist/*.zip
+          if-no-files-found: ignore
+          retention-days: 7
+
       # Attach each platform's assets to the release created by the caller.
       - name: Publish desktop artifacts
+        if: inputs.tag != '' || github.ref_type == 'tag' || github.ref_name == 'electron'
         uses: softprops/action-gh-release@v2
         with:
           # Use the supplied tag for reusable and manual runs.

@@ -49,7 +49,7 @@
     "clean": "node scripts/clean.js",
     "electron:dev": "node scripts/electron-dev.mjs",
     "electron:dev:inspect": "NODE_ENV=development electron --inspect=9229 build/electron/main/index.mjs",
-    "electron:build:deps": "concurrently \"npm run electron:build:main\" \"npm run electron:build:preload\" --kill-others-on-fail",
+    "electron:build:deps": "npm run electron:build:main && npm run electron:build:preload",
     "electron:build:main": "vite build --config ./electron/main/vite.config.ts",
     "electron:build:preload": "vite build --config ./electron/preload/vite.config.ts",
     "electron:build:renderer": "react-router build --config vite-electron.config.ts",
