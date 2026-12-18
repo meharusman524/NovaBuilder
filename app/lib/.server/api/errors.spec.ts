@@ -257,6 +257,36 @@ describe('toSafeStreamErrorMessage', () => {
     expect(logs).toContain('type=NoOutputGeneratedError, status=unknown, retryable=unknown, reason=no-output');
     expect(logs).not.toContain('secret-model');
   });
+
+  it('classifies 400 responseBody token-limit and tool-calling errors without leaking payloads', () => {
+    const token400 = new APICallError({
+      message: 'Bad Request',
+      url: 'https://provider.example/v1/chat/completions',
+      requestBodyValues: {},
+      responseBody: JSON.stringify({
+        error: { message: 'max_tokens is too large for secret-model-id' },
+      }),
+      statusCode: 400,
+    });
+
+    const tokenHint = toSafeStreamErrorMessage(token400);
+    expect(tokenHint).toContain('Token limit exceeded');
+    expect(tokenHint).not.toContain('secret-model-id');
+
+    const tool400 = new APICallError({
+      message: 'Bad Request',
+      url: 'https://provider.example/v1/chat/completions',
+      requestBodyValues: {},
+      responseBody: JSON.stringify({
+        error: { message: 'This model secret-model-id does not support tool_choice required' },
+      }),
+      statusCode: 400,
+    });
+
+    const toolHint = toSafeStreamErrorMessage(tool400);
+    expect(toolHint).toContain('tool-calling parameters (400)');
+    expect(toolHint).not.toContain('secret-model-id');
+  });
 });
 
 describe('toSafeTextStream', () => {

@@ -119,3 +119,133 @@ describe('Ollama fast local streaming', () => {
     expect(systemMsg?.content).toContain('helpful, concise AI assistant');
   });
 });
+
+describe('Custom OpenAI-compatible provider compatibility', () => {
+  it('bounds maxOutputTokens within maxTokenAllowed and forces systemMessageMode=system for custom providers', async () => {
+    const capturedParams: any[] = [];
+
+    const modelSpy = new MockLanguageModelV4({
+      doStream: async (params) => {
+        capturedParams.push(params);
+
+        return {
+          stream: simulateReadableStream({
+            chunks: [
+              { type: 'text-start' as const, id: '1' },
+              { type: 'text-delta' as const, id: '1', delta: 'ok' },
+              { type: 'text-end' as const, id: '1' },
+              {
+                type: 'finish' as const,
+                finishReason: { unified: 'stop', raw: 'stop' },
+                usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } as any,
+              },
+            ],
+          }),
+        };
+      },
+    });
+
+    const manager = LLMManager.getInstance();
+
+    const providerSettings = {
+      'free-ai': {
+        enabled: true,
+        isCustom: true,
+        baseUrl: 'https://freeai.example/v1',
+        customModels: 'gpt-5-mini',
+      },
+    };
+
+    const customProvider = manager.getProvider('free-ai', providerSettings)!;
+    vi.spyOn(customProvider, 'getModelInstance').mockReturnValue(modelSpy);
+
+    const result = await streamText({
+      provider: 'free-ai',
+      model: 'gpt-5-mini',
+      chatMode: 'discuss',
+      providerSettings,
+      messages: [{ role: 'user', parts: [{ type: 'text', text: 'hi' }] }],
+    });
+
+    await Array.fromAsync(result.textStream);
+
+    expect(capturedParams[0].maxOutputTokens).toBe(4096);
+    expect(capturedParams[0].providerOptions?.openai?.systemMessageMode).toBe('system');
+  });
+
+  it('recovers from HTTP 400 tool_choice rejection during streamText', async () => {
+    let attempts = 0;
+
+    const execute = vi.fn(async () => ({ ok: true }));
+
+    const modelSpy = new MockLanguageModelV4({
+      doStream: async (params) => {
+        attempts++;
+
+        if (attempts === 1 && params.toolChoice?.type === 'required') {
+          throw new APICallError({
+            message: 'tool_choice required is not supported for this model',
+            url: 'https://freeai.example/v1/chat/completions',
+            requestBodyValues: {},
+            statusCode: 400,
+          });
+        }
+
+        return {
+          stream: simulateReadableStream({
+            chunks: [
+              {
+                type: 'tool-call' as const,
+                toolCallId: 'c1',
+                toolName: 'sample_tool',
+                input: JSON.stringify({ q: 'hello' }),
+              },
+              {
+                type: 'finish' as const,
+                finishReason: { unified: 'tool-calls', raw: 'tool_calls' },
+                usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } as any,
+              },
+            ],
+          }),
+        };
+      },
+    });
+
+    const manager = LLMManager.getInstance();
+
+    const providerSettings = {
+      'free-ai': {
+        enabled: true,
+        isCustom: true,
+        baseUrl: 'https://freeai.example/v1',
+        customModels: 'gpt-4o-mini',
+      },
+    };
+
+    const customProvider = manager.getProvider('free-ai', providerSettings)!;
+    vi.spyOn(customProvider, 'getModelInstance').mockReturnValue(modelSpy);
+
+    const result = await streamText({
+      provider: 'free-ai',
+      model: 'gpt-4o-mini',
+      chatMode: 'discuss',
+      providerSettings,
+      options: {
+        toolChoice: 'required',
+        tools: {
+          sample_tool: tool({
+            inputSchema: jsonSchema({ type: 'object', properties: { q: { type: 'string' } } }),
+            execute,
+          }),
+        },
+      },
+      messages: [{ role: 'user', parts: [{ type: 'text', text: 'hi' }] }],
+    });
+
+    const chunks = await Array.fromAsync(toUIMessageStream({ stream: result.stream }));
+    expect(execute).toHaveBeenCalledOnce();
+    expect(chunks.some((chunk) => chunk.type === 'error')).toBe(false);
+    expect(modelSpy.doStreamCalls).toHaveLength(2);
+    expect(modelSpy.doStreamCalls[1].toolChoice).toEqual({ type: 'auto' });
+  });
+});

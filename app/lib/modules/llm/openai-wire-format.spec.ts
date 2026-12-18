@@ -147,6 +147,40 @@ describe('OpenAI provider wire format (characterization, v4)', () => {
     expect(url.startsWith('https://api.perplexity.ai/')).toBe(true);
     expect(url).toContain('/chat/completions');
   });
+
+  it('retries once without stream_options when upstream rejects stream_options with 400', async () => {
+    let attempt = 0;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      calls.push({ url, init });
+      attempt++;
+
+      if (attempt === 1) {
+        return Response.json({ error: { message: 'Extra inputs are not permitted: stream_options' } }, { status: 400 });
+      }
+
+      return new Response(
+        [
+          'data: {"id":"1","object":"chat.completion.chunk","created":1,"model":"test","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}',
+          'data: {"id":"1","object":"chat.completion.chunk","created":1,"model":"test","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}',
+          'data: [DONE]',
+          '',
+        ].join('\n\n'),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      );
+    }) as typeof globalThis.fetch;
+
+    const model = getOpenAILikeModel('https://freeai.example/v1', 'k', 'gpt-4o-mini');
+    await requestUrl(model);
+
+    expect(calls).toHaveLength(2);
+
+    const firstBody = JSON.parse(String(calls[0].init?.body));
+    const secondBody = JSON.parse(String(calls[1].init?.body));
+    expect(firstBody.stream_options).toEqual({ include_usage: true });
+    expect(secondBody.stream_options).toBeUndefined();
+  });
 });
 
 describe('real provider instances still target Chat Completions (characterization, v4)', () => {

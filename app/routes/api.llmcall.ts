@@ -39,20 +39,24 @@ async function getModelList(options: {
 const logger = createScopedLogger('api.llmcall');
 
 function getCompletionTokenLimit(modelDetails: ModelInfo): number {
-  // 1. If model specifies completion tokens, use that
-  if (modelDetails.maxCompletionTokens && modelDetails.maxCompletionTokens > 0) {
-    return modelDetails.maxCompletionTokens;
-  }
-
   const contextWindow =
     modelDetails.maxTokenAllowed && modelDetails.maxTokenAllowed > 0 ? modelDetails.maxTokenAllowed : undefined;
 
-  // 2. Use provider-specific default, bounded by context window if smaller
+  // 1. If model specifies completion tokens, use that (bounded safely when contextWindow is smaller or equal)
+  if (modelDetails.maxCompletionTokens && modelDetails.maxCompletionTokens > 0) {
+    if (contextWindow && modelDetails.maxCompletionTokens >= contextWindow) {
+      return Math.max(256, Math.floor(contextWindow / 2));
+    }
+
+    return modelDetails.maxCompletionTokens;
+  }
+
+  // 2. Use provider-specific default, bounded by context window if smaller or equal
   const providerDefault = PROVIDER_COMPLETION_LIMITS[modelDetails.provider];
 
   if (providerDefault) {
-    return contextWindow && providerDefault > contextWindow
-      ? Math.max(1024, Math.floor(contextWindow / 2))
+    return contextWindow && providerDefault >= contextWindow
+      ? Math.max(256, Math.floor(contextWindow / 2))
       : providerDefault;
   }
 
@@ -60,7 +64,7 @@ function getCompletionTokenLimit(modelDetails: ModelInfo): number {
   const fallbackCap = Math.min(MAX_TOKENS, 16384);
 
   if (contextWindow && fallbackCap >= contextWindow) {
-    return Math.max(1024, Math.floor(contextWindow / 2));
+    return Math.max(256, Math.floor(contextWindow / 2));
   }
 
   return fallbackCap;

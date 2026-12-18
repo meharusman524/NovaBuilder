@@ -5,7 +5,7 @@ import {
   type ModelMessage,
   type UIMessage,
 } from 'ai';
-import { withAgentStreamDeadlines, withAgentToolCallRecovery } from './agent-stream';
+import { withAgentStreamDeadlines, withAgentToolCallRecovery, withProviderParameterFallback } from './agent-stream';
 import { MAX_TOKENS, PROVIDER_COMPLETION_LIMITS, isReasoningModel, type FileMap } from './constants';
 import { prepareModelMessages } from './model-messages';
 import { withDevelopmentCommentaryWorkstyle } from './prompt-workstyle';
@@ -22,6 +22,7 @@ import { getSystemPrompt } from '~/lib/common/prompts/prompts';
 import { LLMManager } from '~/lib/modules/llm/manager';
 import { DEFAULT_PROVIDER_NAME } from '~/lib/modules/llm/provider-metadata';
 import OllamaProvider from '~/lib/modules/llm/providers/ollama';
+import OpenAILikeProvider from '~/lib/modules/llm/providers/openai-like';
 import { createMessage, getMessageText } from '~/lib/persistence/messageMigration';
 import type { DesignScheme } from '~/types/design-scheme';
 import type { IProviderSetting } from '~/types/model';
@@ -61,21 +62,38 @@ export interface StreamingOptions extends DerivedStreamOptions {
 
 const logger = createScopedLogger('stream-text');
 
-function getCompletionTokenLimit(modelDetails: any): number {
-  // 1. If model specifies completion tokens, use that
+function getCompletionTokenLimit(modelDetails: any, isOpenAILikeProvider = false): number {
+  const contextWindow =
+    modelDetails.maxTokenAllowed && modelDetails.maxTokenAllowed > 0 ? modelDetails.maxTokenAllowed : undefined;
+
+  // 1. If model specifies completion tokens, use it (bounded within contextWindow when smaller)
   if (modelDetails.maxCompletionTokens && modelDetails.maxCompletionTokens > 0) {
+    if (contextWindow && modelDetails.maxCompletionTokens >= contextWindow) {
+      return Math.max(256, Math.floor(contextWindow / 2));
+    }
+
     return modelDetails.maxCompletionTokens;
   }
 
-  // 2. Use provider-specific default
-  const providerDefault = PROVIDER_COMPLETION_LIMITS[modelDetails.provider];
+  // 2. Use provider-specific default (treating custom OpenAI-compatible providers like OpenAILike)
+  const providerDefault =
+    PROVIDER_COMPLETION_LIMITS[modelDetails.provider] ??
+    (isOpenAILikeProvider ? PROVIDER_COMPLETION_LIMITS.OpenAILike : undefined);
 
   if (providerDefault) {
-    return providerDefault;
+    return contextWindow && providerDefault >= contextWindow
+      ? Math.max(256, Math.floor(contextWindow / 2))
+      : providerDefault;
   }
 
-  // 3. Final fallback to MAX_TOKENS, but cap at reasonable limit for safety
-  return Math.min(MAX_TOKENS, 16384);
+  // 3. Final fallback to MAX_TOKENS, capped safely within context window
+  const fallbackCap = Math.min(MAX_TOKENS, 16384);
+
+  if (contextWindow && fallbackCap >= contextWindow) {
+    return Math.max(256, Math.floor(contextWindow / 2));
+  }
+
+  return fallbackCap;
 }
 
 function sanitizeText(text: string): string {
@@ -372,9 +390,13 @@ export async function streamText(props: {
     }
   }
 
-  const dynamicMaxTokens = modelDetails ? getCompletionTokenLimit(modelDetails) : Math.min(MAX_TOKENS, 16384);
+  const isOpenAILikeProvider = provider instanceof OpenAILikeProvider;
 
-  // Use model-specific limits directly - no artificial cap needed
+  const dynamicMaxTokens = modelDetails
+    ? getCompletionTokenLimit(modelDetails, isOpenAILikeProvider)
+    : Math.min(MAX_TOKENS, 8192);
+
+  // Use model-specific limits bounded safely within the context window
   const safeMaxTokens = dynamicMaxTokens;
 
   logger.info(
@@ -528,9 +550,10 @@ export async function streamText(props: {
   });
 
   const sanitizedModel = withControlTokenSanitizer(selectedModel);
+  const compatibleModel = withProviderParameterFallback(sanitizedModel);
 
   const boundedModel =
-    forwardedOptions.streamRetries !== undefined ? withAgentStreamDeadlines(sanitizedModel) : sanitizedModel;
+    forwardedOptions.streamRetries !== undefined ? withAgentStreamDeadlines(compatibleModel) : compatibleModel;
 
   const isOllamaProvider = provider.name === 'Ollama';
 
@@ -554,6 +577,18 @@ export async function streamText(props: {
     forwardedOptions.providerOptions && typeof forwardedOptions.providerOptions === 'object'
       ? (forwardedOptions.providerOptions as Record<string, any>)
       : {};
+
+  const openAILikeRequestOptions = isOpenAILikeProvider
+    ? {
+        providerOptions: {
+          ...existingProviderOptions,
+          openai: {
+            systemMessageMode: 'system' as const,
+            ...(existingProviderOptions.openai || {}),
+          },
+        },
+      }
+    : {};
 
   const ollamaRequestOptions = isOllamaProvider
     ? {
@@ -584,6 +619,7 @@ export async function streamText(props: {
     ...tokenParams,
     messages: await prepareModelMessages(processedMessages as UIMessage[]),
     ...forwardedOptions,
+    ...openAILikeRequestOptions,
     ...ollamaRequestOptions,
 
     async onChunk(event) {

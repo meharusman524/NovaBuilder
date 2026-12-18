@@ -375,6 +375,52 @@ function getCombinedNormalizedMessage(error: unknown): string {
   return parts.join(' ').toLowerCase();
 }
 
+function getResponseErrorMessageForClassification(error: unknown): string {
+  const visited = new Set<unknown>();
+  const queue: unknown[] = [error];
+
+  while (queue.length > 0) {
+    const current = queue.shift();
+
+    if (!current || typeof current !== 'object' || visited.has(current)) {
+      continue;
+    }
+
+    visited.add(current);
+
+    if ('responseBody' in current && typeof (current as { responseBody?: unknown }).responseBody === 'string') {
+      const raw = (current as { responseBody: string }).responseBody;
+
+      try {
+        const parsed = JSON.parse(raw) as { error?: { message?: unknown }; message?: unknown; detail?: unknown };
+        const text = parsed?.error?.message ?? parsed?.message ?? parsed?.detail;
+
+        if (typeof text === 'string' && text) {
+          return text.toLowerCase();
+        }
+      } catch {
+        return raw.toLowerCase();
+      }
+    }
+
+    const record = current as { cause?: unknown; lastError?: unknown; errors?: unknown[] };
+
+    if (record.cause) {
+      queue.push(record.cause);
+    }
+
+    if (record.lastError) {
+      queue.push(record.lastError);
+    }
+
+    if (Array.isArray(record.errors)) {
+      queue.push(...record.errors);
+    }
+  }
+
+  return '';
+}
+
 const loggedStreamErrors = new WeakSet<object>();
 
 /** Converts a streaming provider error to a client-safe hint without forwarding diagnostics. */
@@ -413,6 +459,8 @@ export function toSafeStreamErrorMessage(error: unknown): string {
   const providerMessage = error instanceof Error ? error.message : String(error);
   const normalizedMessage = providerMessage.toLowerCase();
   const combinedMessage = getCombinedNormalizedMessage(error);
+  const responseDiagMessage = getResponseErrorMessageForClassification(error);
+  const classificationText = [combinedMessage, responseDiagMessage].filter(Boolean).join(' ');
 
   const statusCode = getStreamErrorStatus(error);
   const errorCode = getErrorCode(error).toUpperCase();
@@ -542,6 +590,19 @@ export function toSafeStreamErrorMessage(error: unknown): string {
     return 'Custom error: The requested model or API endpoint was not found (404). Verify your model ID and Base URL.';
   }
 
+  if (isTokenLimitText(classificationText)) {
+    return 'Custom error: Token limit exceeded. The request exceeds the selected model token or context limit. Start a new chat or switch to a model with a larger context window.';
+  }
+
+  if (
+    statusCode === 400 &&
+    /does not support (?:tool|function)|tools? (?:is|are) not supported|function[_ ]?calling.*not supported|tool[_ ]?choice/i.test(
+      classificationText,
+    )
+  ) {
+    return 'Custom error: The selected model or provider rejected tool-calling parameters (400). Try switching to Discuss mode or selecting a tool-capable model.';
+  }
+
   if (statusCode === 400 || combinedMessage.includes('invalid_request_error')) {
     return 'Custom error: The AI provider rejected the request (400 Bad Request). Verify the selected model and provider settings.';
   }
@@ -646,6 +707,17 @@ export function toTokenLimitError(provider: string): ApiError {
   );
 }
 
+function isTokenLimitText(text: string): boolean {
+  return (
+    /\bmax[_ -]?(?:output[_ -]?|completion[_ -]?)?tokens?\b/.test(text) ||
+    /\btoken\s+limit\s+(?:exceeded|exceeds|reached)\b/.test(text) ||
+    /\b(?:maximum|max)\s+context\s+length\b/.test(text) ||
+    /\bcontext\s+length\b.{0,40}\b(?:exceed(?:ed|s)?|maximum|limit)\b/.test(text) ||
+    /\btoo\s+many\s+tokens\b/.test(text) ||
+    /\brequested\s+tokens\b.{0,40}\b(?:exceed(?:ed|s)?|maximum|limit)\b/.test(text)
+  );
+}
+
 /** Identifies provider token-limit diagnostics without forwarding their text. */
 export function isTokenLimitFailure(error: unknown): error is Error {
   if (!(error instanceof Error) || isTypedFailure(error)) {
@@ -653,15 +725,9 @@ export function isTokenLimitFailure(error: unknown): error is Error {
   }
 
   const message = error.message.toLowerCase();
+  const responseDiag = getResponseErrorMessageForClassification(error);
 
-  return (
-    /\bmax[_ -]?tokens?\b/.test(message) ||
-    /\btoken\s+limit\s+(?:exceeded|exceeds|reached)\b/.test(message) ||
-    /\b(?:maximum|max)\s+context\s+length\b/.test(message) ||
-    /\bcontext\s+length\b.{0,40}\b(?:exceed(?:ed|s)?|maximum|limit)\b/.test(message) ||
-    /\btoo\s+many\s+tokens\b/.test(message) ||
-    /\brequested\s+tokens\b.{0,40}\b(?:exceed(?:ed|s)?|maximum|limit)\b/.test(message)
-  );
+  return isTokenLimitText(message) || (responseDiag.length > 0 && isTokenLimitText(responseDiag));
 }
 
 function isTypedFailure(error: unknown): boolean {

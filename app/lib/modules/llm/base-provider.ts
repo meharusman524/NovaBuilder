@@ -190,6 +190,44 @@ export abstract class BaseProvider implements ProviderInfo {
 
 type OptionalApiKey = string | undefined;
 
+async function openAICompatibleFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const response = await globalThis.fetch(input, init);
+
+  if (response.status !== 400 || typeof init?.body !== 'string') {
+    return response;
+  }
+
+  let parsedBody: Record<string, unknown>;
+
+  try {
+    parsedBody = JSON.parse(init.body) as Record<string, unknown>;
+  } catch {
+    return response;
+  }
+
+  if (parsedBody.stream_options === undefined) {
+    return response;
+  }
+
+  const responseText = await response
+    .clone()
+    .text()
+    .catch(() => '');
+
+  const lower = responseText.toLowerCase();
+
+  if (lower.includes('stream_options') || lower.includes('include_usage')) {
+    const { stream_options: _dropped, ...retryBody } = parsedBody;
+
+    return globalThis.fetch(input, {
+      ...init,
+      body: JSON.stringify(retryBody),
+    });
+  }
+
+  return response;
+}
+
 export function getOpenAILikeModel(baseURL: string, apiKey: OptionalApiKey, model: string) {
   const openai = createOpenAI({
     baseURL,
@@ -197,6 +235,7 @@ export function getOpenAILikeModel(baseURL: string, apiKey: OptionalApiKey, mode
     headers: {
       'User-Agent': 'NovaBuilder/1.0.4',
     },
+    fetch: openAICompatibleFetch,
   });
 
   return openai.chat(model);

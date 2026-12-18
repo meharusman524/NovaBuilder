@@ -1,8 +1,22 @@
-import { isStepCount, jsonSchema, streamText, tool, toUIMessageStream, type ToolSet, type TextStreamPart } from 'ai';
+import {
+  APICallError,
+  isStepCount,
+  jsonSchema,
+  streamText,
+  tool,
+  toUIMessageStream,
+  type ToolSet,
+  type TextStreamPart,
+} from 'ai';
 import { MockLanguageModelV4 } from 'ai/test';
 import fc from 'fast-check';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createAgentStreamRecovery, withAgentStreamDeadlines, withAgentToolCallRecovery } from './agent-stream';
+import {
+  createAgentStreamRecovery,
+  withAgentStreamDeadlines,
+  withAgentToolCallRecovery,
+  withProviderParameterFallback,
+} from './agent-stream';
 import { toSafeStreamErrorMessage } from '~/lib/.server/api/errors';
 
 const usage = {
@@ -698,5 +712,138 @@ describe('agent provider recovery', () => {
     await collect(result);
     expect(writeExecute).toHaveBeenCalledWith(expect.objectContaining({ path: 'src/App.tsx' }), expect.any(Object));
     expect(deleteExecute).toHaveBeenCalledWith(expect.objectContaining({ path: 'src/legacy.ts' }), expect.any(Object));
+  });
+
+  it('adapts maxOutputTokens, $schema metadata, and tool_choice on HTTP 400 rejections', async () => {
+    const execute = vi.fn(async () => ({ written: true }));
+
+    const model = new MockLanguageModelV4({
+      doStream: async (params) => {
+        if ((params.maxOutputTokens ?? 0) > 4096) {
+          throw new APICallError({
+            message: 'Bad Request',
+            url: 'https://provider.example/v1/chat/completions',
+            requestBodyValues: {},
+            responseBody: JSON.stringify({ error: { message: 'max_tokens is too large' } }),
+            statusCode: 400,
+          });
+        }
+
+        const firstTool = params.tools?.[0];
+
+        if (firstTool?.type === 'function' && '$schema' in (firstTool.inputSchema as Record<string, unknown>)) {
+          throw new APICallError({
+            message: 'Invalid tool schema: $schema not supported',
+            url: 'https://provider.example/v1/chat/completions',
+            requestBodyValues: {},
+            statusCode: 400,
+          });
+        }
+
+        if (params.toolChoice?.type === 'required') {
+          throw new APICallError({
+            message: 'tool_choice required is not supported by this provider',
+            url: 'https://provider.example/v1/chat/completions',
+            requestBodyValues: {},
+            statusCode: 400,
+          });
+        }
+
+        return {
+          stream: new ReadableStream({
+            start(controller) {
+              controller.enqueue({ type: 'stream-start', warnings: [] });
+              controller.enqueue({
+                type: 'tool-call',
+                toolCallId: 'write-1',
+                toolName: 'project_write_file',
+                input: JSON.stringify({ path: 'src/App.tsx' }),
+              });
+              finish(controller, true);
+            },
+          }),
+        };
+      },
+    });
+
+    const wrapped = withAgentToolCallRecovery(withProviderParameterFallback(model), vi.fn());
+
+    const result = await streamText({
+      model: wrapped,
+      prompt: 'Create app.',
+      maxOutputTokens: 8192,
+      toolChoice: 'required',
+      tools: {
+        project_write_file: tool({
+          inputSchema: jsonSchema({
+            $schema: 'http://json-schema.org/draft-07/schema#',
+            type: 'object',
+            properties: { path: { type: 'string' } },
+          }),
+          execute,
+        }),
+      },
+      streamRetries: 0,
+    });
+
+    const chunks = await collect(result);
+    expect(model.doStreamCalls).toHaveLength(4);
+    expect(model.doStreamCalls[1].maxOutputTokens).toBe(4096);
+    expect(model.doStreamCalls[2].tools?.[0]).not.toHaveProperty('inputSchema.$schema');
+    expect(model.doStreamCalls[3].toolChoice).toEqual({ type: 'auto' });
+    expect(execute).toHaveBeenCalledOnce();
+    expect(chunks.some((chunk) => chunk.type === 'error')).toBe(false);
+  });
+
+  it('drops unsupported tools cleanly on HTTP 400 when tool calling is unsupported', async () => {
+    const model = new MockLanguageModelV4({
+      doStream: async (params) => {
+        if (params.tools && params.tools.length > 0) {
+          throw new APICallError({
+            message: 'This model does not support tools',
+            url: 'https://provider.example/v1/chat/completions',
+            requestBodyValues: {},
+            statusCode: 400,
+          });
+        }
+
+        return {
+          stream: new ReadableStream({
+            start(controller) {
+              controller.enqueue({ type: 'stream-start', warnings: [] });
+              controller.enqueue({ type: 'text-start', id: 'ok' });
+              controller.enqueue({ type: 'text-delta', id: 'ok', delta: '<boltArtifact>ok</boltArtifact>' });
+              controller.enqueue({ type: 'text-end', id: 'ok' });
+              finish(controller);
+            },
+          }),
+        };
+      },
+    });
+
+    const wrapped = withAgentToolCallRecovery(withProviderParameterFallback(model), vi.fn());
+
+    const result = await streamText({
+      model: wrapped,
+      prompt: 'Create app.',
+      toolChoice: 'auto',
+      tools: {
+        project_write_file: tool({
+          inputSchema: jsonSchema({
+            type: 'object',
+            properties: { path: { type: 'string' } },
+          }),
+        }),
+      },
+      streamRetries: 0,
+    });
+
+    const chunks = await collect(result);
+    expect(model.doStreamCalls).toHaveLength(2);
+    expect(model.doStreamCalls[1].tools).toBeUndefined();
+    expect(chunks.some((chunk) => chunk.type === 'error')).toBe(false);
+    expect(chunks).toContainEqual(
+      expect.objectContaining({ type: 'text-delta', delta: '<boltArtifact>ok</boltArtifact>' }),
+    );
   });
 });

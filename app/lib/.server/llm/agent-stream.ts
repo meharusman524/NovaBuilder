@@ -9,6 +9,308 @@ import {
 const DEFAULT_ATTEMPT_LIMITS = { firstMs: 120_000, idleMs: 120_000, attemptMs: 300_000 };
 const MAX_RECOVERY_ATTEMPTS = 2;
 const MAX_RECOVERED_CALLS = 8;
+const MAX_PARAMETER_FALLBACK_RETRIES = 3;
+
+const toolsUnsupportedStreams = new WeakSet<ReadableStream<unknown>>();
+
+function readErrorStatusCode(error: unknown): number | undefined {
+  if (!error || typeof error !== 'object') {
+    return undefined;
+  }
+
+  if ('statusCode' in error && typeof (error as { statusCode?: unknown }).statusCode === 'number') {
+    return (error as { statusCode: number }).statusCode;
+  }
+
+  if ('status' in error && typeof (error as { status?: unknown }).status === 'number') {
+    return (error as { status: number }).status;
+  }
+
+  if ('cause' in error && (error as { cause?: unknown }).cause) {
+    return readErrorStatusCode((error as { cause: unknown }).cause);
+  }
+
+  return undefined;
+}
+
+function readDiagnosticTextForCompatibility(error: unknown): string {
+  const parts: string[] = [];
+  const visited = new Set<unknown>();
+  const queue: unknown[] = [error];
+
+  while (queue.length > 0) {
+    const current = queue.shift();
+
+    if (!current || typeof current !== 'object' || visited.has(current)) {
+      continue;
+    }
+
+    visited.add(current);
+
+    if (current instanceof Error && current.message) {
+      parts.push(current.message);
+    }
+
+    const record = current as {
+      responseBody?: unknown;
+      cause?: unknown;
+      lastError?: unknown;
+      errors?: unknown[];
+    };
+
+    if (typeof record.responseBody === 'string' && record.responseBody) {
+      parts.push(record.responseBody);
+    }
+
+    if (record.cause) {
+      queue.push(record.cause);
+    }
+
+    if (record.lastError) {
+      queue.push(record.lastError);
+    }
+
+    if (Array.isArray(record.errors)) {
+      queue.push(...record.errors);
+    }
+  }
+
+  return parts.join(' ').toLowerCase();
+}
+
+function stripSchemaMetaKeywords(schema: unknown, aggressive: boolean): unknown {
+  if (!schema || typeof schema !== 'object') {
+    return schema;
+  }
+
+  if (Array.isArray(schema)) {
+    return schema.map((item) => stripSchemaMetaKeywords(item, aggressive));
+  }
+
+  const next: Record<string, unknown> = {};
+
+  for (const [key, value] of Object.entries(schema as Record<string, unknown>)) {
+    if (key === '$schema' || key === '$id') {
+      continue;
+    }
+
+    if (key === 'maximum' && value === Number.MAX_SAFE_INTEGER) {
+      continue;
+    }
+
+    if (
+      aggressive &&
+      (key === 'additionalProperties' || key === 'pattern' || key === 'minLength' || key === 'maxLength')
+    ) {
+      continue;
+    }
+
+    next[key] =
+      key === 'properties' && value && typeof value === 'object' && !Array.isArray(value)
+        ? Object.fromEntries(
+            Object.entries(value as Record<string, unknown>).map(([propKey, propSchema]) => [
+              propKey,
+              stripSchemaMetaKeywords(propSchema, aggressive),
+            ]),
+          )
+        : stripSchemaMetaKeywords(value, aggressive);
+  }
+
+  return next;
+}
+
+function buildCompatibilityFallbackParams(
+  params: Parameters<Exclude<LanguageModel, string>['doStream']>[0],
+  error: unknown,
+  stage: number,
+): {
+  nextParams: Parameters<Exclude<LanguageModel, string>['doStream']>[0];
+  droppedTools: boolean;
+} | null {
+  if (readErrorStatusCode(error) !== 400) {
+    return null;
+  }
+
+  const diag = readDiagnosticTextForCompatibility(error);
+  const nextParams = { ...params };
+
+  let changed = false;
+  let droppedTools = false;
+
+  // 1. Reduce maxOutputTokens if provider rejected token/context limits
+  if (
+    typeof nextParams.maxOutputTokens === 'number' &&
+    nextParams.maxOutputTokens > 1024 &&
+    /max[_ ]?(?:output[_ ]?|completion[_ ]?)?tokens|context[_ ]?length|token[_ ]?limit|too many tokens|reduce.*length|exceed.*context|must be (?:<=|less than)/i.test(
+      diag,
+    )
+  ) {
+    nextParams.maxOutputTokens = Math.max(1024, Math.floor(nextParams.maxOutputTokens / 2));
+    changed = true;
+  }
+
+  // 2. Fix developer role rejection (common on OpenAI-compatible proxies with reasoning model names)
+  const openaiOptions =
+    nextParams.providerOptions &&
+    typeof nextParams.providerOptions === 'object' &&
+    'openai' in nextParams.providerOptions &&
+    nextParams.providerOptions.openai &&
+    typeof nextParams.providerOptions.openai === 'object'
+      ? (nextParams.providerOptions.openai as Record<string, unknown>)
+      : {};
+
+  if (/\bdeveloper\b|unsupported.*role|invalid.*role/i.test(diag) && openaiOptions.systemMessageMode !== 'system') {
+    nextParams.providerOptions = {
+      ...(nextParams.providerOptions || {}),
+      openai: {
+        ...openaiOptions,
+        systemMessageMode: 'system',
+      },
+    } as typeof nextParams.providerOptions;
+    changed = true;
+  }
+
+  // 3. Drop sampling/reasoning parameters explicitly rejected by upstream
+  if (/\btemperature\b/i.test(diag) && nextParams.temperature !== undefined) {
+    delete nextParams.temperature;
+    changed = true;
+  }
+
+  if (/\btop_?p\b/i.test(diag) && nextParams.topP !== undefined) {
+    delete nextParams.topP;
+    changed = true;
+  }
+
+  if (/frequency_penalty/i.test(diag) && nextParams.frequencyPenalty !== undefined) {
+    delete nextParams.frequencyPenalty;
+    changed = true;
+  }
+
+  if (/presence_penalty/i.test(diag) && nextParams.presencePenalty !== undefined) {
+    delete nextParams.presencePenalty;
+    changed = true;
+  }
+
+  if (
+    /reasoning_effort|reasoning/i.test(diag) &&
+    ('reasoning' in nextParams || openaiOptions.reasoningEffort != null)
+  ) {
+    delete (nextParams as Record<string, unknown>).reasoning;
+
+    if (openaiOptions.reasoningEffort != null) {
+      nextParams.providerOptions = {
+        ...(nextParams.providerOptions || {}),
+        openai: {
+          ...openaiOptions,
+          reasoningEffort: undefined,
+        },
+      } as typeof nextParams.providerOptions;
+    }
+
+    changed = true;
+  }
+
+  // 4. Handle explicit tool-calling / schema / tool_choice incompatibilities
+  if (
+    nextParams.tools &&
+    nextParams.tools.length > 0 &&
+    /does not support (?:tool|function)|tools? (?:is|are) not supported|function[_ ]?calling.*not supported|unsupported.*tools?|cannot use tools|no endpoints found that support tool/i.test(
+      diag,
+    )
+  ) {
+    nextParams.tools = undefined;
+    nextParams.toolChoice = undefined;
+    changed = true;
+    droppedTools = true;
+  } else if (
+    !changed &&
+    nextParams.toolChoice &&
+    (nextParams.toolChoice.type === 'required' || nextParams.toolChoice.type === 'tool') &&
+    /tool[_ ]?choice|tool choice|required|specific function|forced.*tool|function_call/i.test(diag)
+  ) {
+    // Many OpenAI-compatible gateways reject tool_choice: "required" or named tool choice with HTTP 400
+    nextParams.toolChoice = { type: 'auto' };
+    changed = true;
+  } else if (
+    !changed &&
+    Array.isArray(nextParams.tools) &&
+    nextParams.tools.length > 0 &&
+    /schema|\$schema|additionalproperties|parameters|tools?|function|validation|invalid/i.test(diag)
+  ) {
+    const aggressive = stage > 0;
+
+    const cleanedTools = nextParams.tools.map((tool) =>
+      tool.type === 'function'
+        ? {
+            ...tool,
+            inputSchema: stripSchemaMetaKeywords(tool.inputSchema, aggressive),
+          }
+        : tool,
+    );
+
+    if (JSON.stringify(cleanedTools) !== JSON.stringify(nextParams.tools)) {
+      nextParams.tools = cleanedTools as typeof nextParams.tools;
+      changed = true;
+    } else if (
+      nextParams.toolChoice &&
+      (nextParams.toolChoice.type === 'required' || nextParams.toolChoice.type === 'tool')
+    ) {
+      nextParams.toolChoice = { type: 'auto' };
+      changed = true;
+    }
+  } else if (
+    !changed &&
+    nextParams.toolChoice &&
+    (nextParams.toolChoice.type === 'required' || nextParams.toolChoice.type === 'tool')
+  ) {
+    nextParams.toolChoice = { type: 'auto' };
+    changed = true;
+  }
+
+  return changed ? { nextParams, droppedTools } : null;
+}
+
+/** Retries HTTP 400 parameter/tool-compatibility rejections once with safer compatible options. */
+export function withProviderParameterFallback(model: LanguageModel) {
+  if (typeof model === 'string') {
+    return model;
+  }
+
+  const normalized = wrapLanguageModel({ model, middleware: [] });
+  type DoStreamParams = Parameters<typeof normalized.doStream>[0];
+
+  return wrapDoStream(normalized, async (params: DoStreamParams) => {
+    let attemptParams: DoStreamParams = params;
+    let droppedTools = false;
+
+    for (let attempt = 0; attempt <= MAX_PARAMETER_FALLBACK_RETRIES; attempt++) {
+      try {
+        const result = await normalized.doStream(attemptParams);
+
+        if (droppedTools) {
+          toolsUnsupportedStreams.add(result.stream);
+        }
+
+        return result;
+      } catch (error) {
+        if (attempt === MAX_PARAMETER_FALLBACK_RETRIES) {
+          throw error;
+        }
+
+        const adapted = buildCompatibilityFallbackParams(attemptParams, error, attempt);
+
+        if (!adapted) {
+          throw error;
+        }
+
+        attemptParams = adapted.nextParams as DoStreamParams;
+        droppedTools = droppedTools || adapted.droppedTools;
+      }
+    }
+
+    return normalized.doStream(attemptParams);
+  });
+}
 
 function wrapDoStream<TModel extends Exclude<LanguageModel, string>>(
   model: TModel,
@@ -68,6 +370,11 @@ export function withAgentToolCallRecovery(
       : cancellation.signal;
 
     const initial = await normalized.doStream({ ...params, abortSignal });
+
+    if (toolsUnsupportedStreams.has(initial.stream)) {
+      return initial;
+    }
+
     type Part = Awaited<ReturnType<typeof normalized.doStream>>['stream'] extends ReadableStream<infer T> ? T : never;
 
     let reader: ReadableStreamDefaultReader<Part> | undefined;
