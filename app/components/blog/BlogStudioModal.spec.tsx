@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BlogStudioModal } from '~/components/blog/BlogStudioModal';
 import { blogAnalyticsStore, resetBlogAnalytics } from '~/lib/blog/blogAnalyticsStore';
 import { blogDraftsStore } from '~/lib/blog/blogDraftStore';
+import { providersStore } from '~/lib/stores/settings';
 import { workbenchStore } from '~/lib/stores/workbench';
 import { WORK_DIR } from '~/utils/constants';
 
@@ -516,5 +517,99 @@ describe('BlogStudioModal UI & publishing flows', () => {
     expect(storedPrefs).toContain('11223344');
     expect(storedPrefs).not.toContain('ya29.secret-in-memory-token');
     expect(storedPrefs).not.toContain('AIzaSySecretKey123');
+  });
+
+  it('filters AI Provider list to enabled providers and dynamically loads custom provider models with API keys', async () => {
+    const initialProviders = providersStore.get();
+    const prevCookie = document.cookie;
+
+    try {
+      providersStore.set({
+        Anthropic: {
+          name: 'Anthropic',
+          staticModels: [{ name: 'claude-sonnet-4-6', label: 'Claude', provider: 'Anthropic', maxTokenAllowed: 8000 }],
+          settings: { enabled: false },
+        },
+        Groq: {
+          name: 'Groq',
+          staticModels: [{ name: 'llama-3.3-70b-versatile', label: 'Llama', provider: 'Groq', maxTokenAllowed: 8000 }],
+          settings: { enabled: true },
+        },
+        'free-ai': {
+          name: 'free-ai',
+          displayName: 'Free AI',
+          isCustom: true,
+          staticModels: [],
+          settings: {
+            enabled: true,
+            isCustom: true,
+            displayName: 'Free AI',
+            baseUrl: 'https://api.example.com/v1',
+          },
+        },
+      });
+      document.cookie = 'apiKeys=' + encodeURIComponent(JSON.stringify({ 'free-ai': 'sk-custom-test' }));
+      document.cookie = 'selectedProvider=Anthropic';
+      document.cookie = 'selectedModel=claude-sonnet-4-6';
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const urlStr = String(input);
+
+        if (urlStr.includes('/api/models/free-ai')) {
+          return {
+            ok: true,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: async () => ({
+              modelList: [
+                { name: 'free-gpt-4o', label: 'Free GPT-4o', provider: 'free-ai', maxTokenAllowed: 8192 },
+                { name: 'free-deepseek-r1', label: 'Free DeepSeek R1', provider: 'free-ai', maxTokenAllowed: 8192 },
+              ],
+            }),
+          } as Response;
+        }
+
+        return {
+          ok: true,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ modelList: [] }),
+        } as Response;
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      render(
+        <MemoryRouter>
+          <BlogStudioModal open={true} onClose={vi.fn()} initialTopic="Custom Provider Sync Test" />
+        </MemoryRouter>,
+      );
+
+      const providerSelect = screen.getByLabelText('AI Provider') as HTMLSelectElement;
+      const optionValues = Array.from(providerSelect.options).map((o) => o.value);
+
+      // Disabled Anthropic must not appear; only enabled Groq + Free AI appear
+      expect(optionValues).toEqual(['Groq', 'free-ai']);
+
+      fireEvent.change(providerSelect, { target: { value: 'free-ai' } });
+
+      await waitFor(() => {
+        const modelSelect = screen.getByLabelText('Model') as HTMLSelectElement;
+        const modelOptions = Array.from(modelSelect.options).map((o) => o.value);
+        expect(modelOptions).toContain('free-gpt-4o');
+        expect(modelOptions).toContain('free-deepseek-r1');
+        expect(modelSelect.value).toBe('free-gpt-4o');
+      });
+
+      const customModelCall = fetchMock.mock.calls.find(([url]) => String(url).includes('/api/models/free-ai'));
+      expect(customModelCall).toBeTruthy();
+
+      const headers = (customModelCall?.[1]?.headers || {}) as Record<string, string>;
+      expect(headers['X-Api-Keys']).toContain('sk-custom-test');
+      expect(headers['X-Provider-Settings']).toContain('https://api.example.com/v1');
+    } finally {
+      providersStore.set(initialProviders);
+      document.cookie = prevCookie;
+      document.cookie = 'selectedProvider=; expires=Thu, 01 Jan 1970 00:00:00 GMT';
+      document.cookie = 'selectedModel=; expires=Thu, 01 Jan 1970 00:00:00 GMT';
+      document.cookie = 'apiKeys=; expires=Thu, 01 Jan 1970 00:00:00 GMT';
+    }
   });
 });

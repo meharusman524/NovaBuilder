@@ -69,26 +69,49 @@ export function resolveActiveLlmConfig(override?: LlmOverrideOptions): ActiveLlm
   const apiKeys = typeof document !== 'undefined' ? getApiKeysFromCookies() : {};
 
   const configuredCloudProvider = PROVIDER_LIST.find((item) => Boolean(apiKeys[item.name]?.trim()))?.name;
+  const enabledProviders = Object.values(allProviders).filter((item) => item?.settings?.enabled);
 
   const enabledProvider =
-    Object.values(allProviders).find((item) => item?.settings?.enabled)?.name ||
+    enabledProviders[0]?.name ||
     configuredCloudProvider ||
     PROVIDER_LIST.find((item) => item.name === DEFAULT_PROVIDER.name)?.name ||
     DEFAULT_PROVIDER.name;
 
-  const providerName = override?.providerName?.trim() || cookieProvider?.trim() || enabledProvider;
+  const trimmedCookieProvider = cookieProvider?.trim();
 
+  const cookieProviderUsable =
+    Boolean(trimmedCookieProvider) &&
+    (enabledProviders.length === 0 || enabledProviders.some((item) => item.name === trimmedCookieProvider));
+
+  const providerName =
+    override?.providerName?.trim() || (cookieProviderUsable ? trimmedCookieProvider! : enabledProvider);
+
+  const providerConfig = allProviders[providerName];
   const providerMeta = PROVIDER_LIST.find((item) => item.name === providerName);
-  const firstStaticModel = providerMeta?.staticModels?.[0]?.name;
+  const firstStaticModel = providerConfig?.staticModels?.[0]?.name || providerMeta?.staticModels?.[0]?.name;
+
+  const customModelsRaw =
+    providerSettings[providerName]?.customModels || providerSettings[providerName]?.OPENAI_LIKE_API_MODELS || '';
+  const firstCustomModel = customModelsRaw
+    ? customModelsRaw
+        .split(/[;,]/)
+        .map((s) => s.trim().split(':')[0]?.trim())
+        .find(Boolean)
+    : undefined;
 
   const defaultModelForProvider =
     providerName === 'Ollama'
       ? 'qwen3.5:4b'
       : providerName === 'LMStudio'
         ? 'local-model'
-        : firstStaticModel || DEFAULT_MODEL;
+        : firstCustomModel || firstStaticModel || DEFAULT_MODEL;
 
-  const modelName = override?.modelName?.trim() || cookieModel?.trim() || defaultModelForProvider;
+  const cookieModelMatchesProvider = !trimmedCookieProvider || trimmedCookieProvider === providerName;
+
+  const modelName =
+    override?.modelName?.trim() ||
+    (cookieModelMatchesProvider ? cookieModel?.trim() : undefined) ||
+    defaultModelForProvider;
 
   return {
     providerName,

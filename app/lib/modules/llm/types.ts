@@ -16,6 +16,7 @@ export interface ModelInfo {
 
 export interface ProviderMetadata {
   name: string;
+  displayName?: string;
   staticModels: ModelInfo[];
   config: ProviderConfig;
   getApiKeyLink?: string;

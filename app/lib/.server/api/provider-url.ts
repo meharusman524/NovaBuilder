@@ -172,7 +172,7 @@ export function normalizeProviderBaseUrl(rawUrl: string, options: NormalizeProvi
   let normalized = parsed.toString().replace(/\/+$/, '');
 
   if (stripEndpointSuffixes) {
-    normalized = normalized.replace(/\/chat\/completions$/i, '').replace(/\/+$/, '');
+    normalized = normalized.replace(/\/(?:chat\/completions|completions|responses|models)$/i, '').replace(/\/+$/, '');
   }
 
   return normalized;

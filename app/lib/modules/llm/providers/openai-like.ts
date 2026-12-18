@@ -28,6 +28,7 @@ const DEFAULT_POPULAR_MODELS = [
 export default class OpenAILikeProvider extends BaseProvider {
   displayName?: string;
   isCustom?: boolean;
+  private _resolvedBaseUrlByRaw: Map<string, string> = new Map();
 
   constructor(customConfig?: CustomProviderConfig) {
     if (customConfig?.name) {
@@ -46,7 +47,7 @@ export default class OpenAILikeProvider extends BaseProvider {
       this.isCustom = true;
     } else {
       super(PROVIDER_METADATA.OpenAILike);
-      this.displayName = PROVIDER_METADATA.OpenAILike.displayName || 'OpenAI Compatible';
+      this.displayName = (PROVIDER_METADATA.OpenAILike as { displayName?: string }).displayName || 'OpenAI Compatible';
       this.isCustom = false;
     }
   }
@@ -156,6 +157,9 @@ export default class OpenAILikeProvider extends BaseProvider {
                 .filter((item): item is ModelInfo => item !== null);
 
               if (fetchedModels.length > 0) {
+                const resolvedBase = url.replace(/\/models$/i, '');
+                this._resolvedBaseUrlByRaw.set(cleanBaseUrl, resolvedBase);
+
                 // If user also provided custom models, merge them
                 const fetchedNames = new Set(fetchedModels.map((m) => m.name));
                 const nonDuplicateCustom = parsedCustomModels.filter((m) => !fetchedNames.has(m.name));
@@ -276,10 +280,11 @@ export default class OpenAILikeProvider extends BaseProvider {
     }
 
     const cleanBaseUrl = this._normalizeBaseUrl(baseUrl, envRecord);
+    const effectiveBaseUrl = this._resolvedBaseUrlByRaw.get(cleanBaseUrl) || cleanBaseUrl;
 
     // Ensure non-empty apiKey for createOpenAI SDK even if local/unauthenticated
     const effectiveApiKey = apiKey || 'no-api-key-required';
 
-    return getOpenAILikeModel(cleanBaseUrl, effectiveApiKey, model);
+    return getOpenAILikeModel(effectiveBaseUrl, effectiveApiKey, model);
   }
 }

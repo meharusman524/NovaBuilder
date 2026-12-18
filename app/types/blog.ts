@@ -101,4 +101,5 @@ export interface BlogArticleAnalyticsRecord {
   dailyHistory: BlogDailyViewPoint[];
   keywordRankings: BlogKeywordRanking[];
   updatedAt: string;
+  isSimulated?: boolean;
 }

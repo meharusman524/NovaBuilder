@@ -100,19 +100,33 @@ function sanitizeChatRecord(raw: unknown): ChatHistoryItem | undefined {
           : [],
     })) as UIMessage[];
 
-  const validTimestamp =
-    typeof record.timestamp === 'string' && !Number.isNaN(Date.parse(record.timestamp))
-      ? record.timestamp
-      : new Date(0).toISOString();
-
-  return {
+  const healed: Record<string, unknown> = {
+    ...record,
     id: record.id,
-    urlId: typeof record.urlId === 'string' && record.urlId ? record.urlId : undefined,
-    description: typeof record.description === 'string' ? record.description : undefined,
     messages: sanitizedMessages,
-    timestamp: validTimestamp,
-    metadata: record.metadata && typeof record.metadata === 'object' ? (record.metadata as IChatMetadata) : undefined,
   };
+
+  if ('urlId' in record) {
+    healed.urlId = typeof record.urlId === 'string' && record.urlId ? record.urlId : undefined;
+  }
+
+  if ('description' in record) {
+    healed.description = typeof record.description === 'string' ? record.description : undefined;
+  }
+
+  if ('timestamp' in record) {
+    healed.timestamp =
+      typeof record.timestamp === 'string' && !Number.isNaN(Date.parse(record.timestamp))
+        ? record.timestamp
+        : new Date(0).toISOString();
+  }
+
+  if ('metadata' in record) {
+    healed.metadata =
+      record.metadata && typeof record.metadata === 'object' ? (record.metadata as IChatMetadata) : undefined;
+  }
+
+  return healed as ChatHistoryItem;
 }
 
 export async function getAllChatRecords(db: IDBDatabase): Promise<ChatHistoryItem[]> {

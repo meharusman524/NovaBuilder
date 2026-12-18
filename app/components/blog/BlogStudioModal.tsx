@@ -36,6 +36,8 @@ import { toast } from 'react-toastify';
 import { BlogAnalyticsDashboard } from '~/components/blog/BlogAnalyticsDashboard';
 import { PublishGuideSection, type GuidePlatform } from '~/components/blog/PublishGuideSection';
 import { SeoAnalyzerPanel } from '~/components/blog/SeoAnalyzerPanel';
+import { getApiKeysFromCookies } from '~/components/chat/APIKeyManager';
+import { API_KEYS_UPDATED_EVENT } from '~/lib/api/apiKeys';
 import {
   buildOfflineStarterDraft,
   buildOfflineStructuredBlock,
@@ -90,7 +92,7 @@ import {
   launchNewBlogSiteWithDraft,
   scaffoldBlogRouteInActiveProject,
 } from '~/lib/blog/blogSiteBridge';
-import { probeLocalProviderModels } from '~/lib/modules/llm/local-discovery';
+import { PROVIDER_SETTINGS_UPDATED_EVENT, probeLocalProviderModels } from '~/lib/modules/llm/local-discovery';
 import { providersStore } from '~/lib/stores/settings';
 import { workbenchStore } from '~/lib/stores/workbench';
 import type {
@@ -103,6 +105,17 @@ import type {
   BlogTone,
 } from '~/types/blog';
 import { PROVIDER_LIST } from '~/utils/constants';
+
+function parseConfiguredCustomModels(raw?: string): string[] {
+  if (!raw || typeof raw !== 'string') {
+    return [];
+  }
+
+  return raw
+    .split(/[;,]/)
+    .map((entry) => entry.trim().split(':')[0]?.trim() || '')
+    .filter(Boolean);
+}
 
 interface BlogStudioModalProps {
   open: boolean;
@@ -203,7 +216,7 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
     [selectedProviderName, selectedModelName, open],
   );
 
-  const probeProviderModels = useCallback(async (providerName: string) => {
+  const probeProviderModels = useCallback(async (providerName: string, probeOptions?: { force?: boolean }) => {
     setIsProbingModels(true);
     setModelProbeStatus(null);
 
@@ -211,16 +224,23 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
       const allSettings = providersStore.get();
       const providerConfig = allSettings[providerName];
       const baseUrl = providerConfig?.settings?.baseUrl;
-      const customModelsStr = providerConfig?.settings?.customModels;
 
-      const customModels = customModelsStr
-        ? customModelsStr
-            .split(',')
-            .map((s: string) => s.trim())
-            .filter(Boolean)
-        : [];
+      const customModels = parseConfiguredCustomModels(
+        providerConfig?.settings?.customModels || providerConfig?.settings?.OPENAI_LIKE_API_MODELS,
+      );
 
-      if (providerName === 'Ollama' || providerName === 'LMStudio') {
+      const apiKeys = typeof document !== 'undefined' ? getApiKeysFromCookies() : {};
+      const isLocalProvider = providerName === 'Ollama' || providerName === 'LMStudio';
+
+      const isCustomProvider = Boolean(
+        providerConfig?.isCustom || providerConfig?.settings?.isCustom || providerName === 'OpenAILike',
+      );
+      const isConfiguredEnabledCloud = Boolean(
+        providerConfig?.settings?.enabled &&
+        (Boolean(apiKeys[providerName]?.trim()) || Boolean(providerConfig?.settings?.baseUrl?.trim())),
+      );
+
+      if (isLocalProvider) {
         const probed = await probeLocalProviderModels(providerName, baseUrl, 3000);
         const probedNames = probed.map((m) => m.name).filter(Boolean);
         const combined = Array.from(new Set([...probedNames, ...customModels]));
@@ -244,20 +264,25 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
             `No models detected in ${providerName} (${baseUrl || `http://127.0.0.1:${defaultPort}`}). Make sure ${providerName} is running with downloaded models.`,
           );
         }
-      } else if (providerConfig?.isCustom) {
+      } else if (isCustomProvider || isConfiguredEnabledCloud || probeOptions?.force) {
         const providerSettingMap: Record<string, any> = {};
         Object.keys(allSettings).forEach((k) => {
           providerSettingMap[k] = allSettings[k].settings;
         });
 
+        const staticNames = (providerConfig?.staticModels || []).map((m) => m.name).filter(Boolean);
+
         try {
-          const res = await fetch(`/api/models?providers=${encodeURIComponent(providerName)}`, {
+          const res = await fetch(`/api/models/${encodeURIComponent(providerName)}`, {
             headers: {
+              'X-Api-Keys': JSON.stringify(apiKeys),
               'X-Provider-Settings': JSON.stringify(providerSettingMap),
             },
           });
 
-          if (res.ok) {
+          const contentType = res.headers.get('content-type') || '';
+
+          if (res.ok && contentType.includes('application/json')) {
             const data = (await res.json()) as { modelList?: Array<{ name: string; provider?: string }> };
 
             const fetched = (data.modelList || [])
@@ -265,23 +290,40 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
               .map((m) => m.name)
               .filter(Boolean);
 
-            const combined = Array.from(new Set([...fetched, ...customModels]));
+            const combined = Array.from(new Set([...customModels, ...fetched, ...staticNames]));
 
             if (combined.length > 0) {
               setDiscoveredModels((prev) => ({
                 ...prev,
                 [providerName]: combined,
               }));
+              setModelProbeStatus(
+                `${combined.length} model(s) loaded for ${providerConfig?.settings?.displayName || providerConfig?.displayName || providerName}`,
+              );
               setSelectedModelName((curr) => {
                 const next = combined.includes(curr) ? curr : combined[0];
                 persistBlogLlmSelection(providerName, next);
 
                 return next;
               });
+            } else {
+              setModelProbeStatus(
+                `No models found for ${providerName}. Check your Base URL, API key, or Custom Models.`,
+              );
             }
+          } else if (customModels.length > 0) {
+            setDiscoveredModels((prev) => ({
+              ...prev,
+              [providerName]: customModels,
+            }));
           }
         } catch {
-          // ignore network failure
+          if (customModels.length > 0) {
+            setDiscoveredModels((prev) => ({
+              ...prev,
+              [providerName]: customModels,
+            }));
+          }
         }
       } else if (customModels.length > 0) {
         setDiscoveredModels((prev) => ({
@@ -304,8 +346,8 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
 
     const list = (enabled.length > 0 ? enabled : all).map((p) => ({
       name: p.name,
-      displayName: p.displayName || p.name,
-      isCustom: p.isCustom || false,
+      displayName: p.settings?.displayName || p.displayName || p.name,
+      isCustom: Boolean(p.isCustom || p.settings?.isCustom),
       staticModels: p.staticModels || [],
     }));
 
@@ -322,46 +364,78 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
   }, [allProviderSettings]);
 
   const availableModelsForProvider = useMemo(() => {
-    const dynamic = discoveredModels[selectedProviderName];
+    const providerConfig = allProviderSettings[selectedProviderName];
+    const dynamic = discoveredModels[selectedProviderName] || [];
 
-    if (dynamic && dynamic.length > 0) {
-      return dynamic;
-    }
-
-    const allSettings = providersStore.get();
-    const providerConfig = allSettings[selectedProviderName];
-    const customModelsStr = providerConfig?.settings?.customModels;
-
-    const customModels = customModelsStr
-      ? customModelsStr
-          .split(',')
-          .map((s: string) => s.trim())
-          .filter(Boolean)
-      : [];
-
-    if (customModels.length > 0) {
-      return customModels;
-    }
-
-    const staticModelsFromConfig = providerConfig?.staticModels?.map((m) => m.name) || [];
-
-    if (staticModelsFromConfig.length > 0) {
-      return staticModelsFromConfig;
-    }
+    const customModels = parseConfiguredCustomModels(
+      providerConfig?.settings?.customModels || providerConfig?.settings?.OPENAI_LIKE_API_MODELS,
+    );
 
     const providerMeta = providerList.find((p) => p.name === selectedProviderName);
-    const staticModels = providerMeta?.staticModels?.map((m) => m.name) || [];
+    const staticModelsFromConfig = providerConfig?.staticModels?.map((m) => m.name).filter(Boolean) || [];
+    const staticModelsFromList = providerMeta?.staticModels?.map((m) => m.name).filter(Boolean) || [];
 
-    if (staticModels.length > 0) {
-      return staticModels;
+    const combined = Array.from(
+      new Set([...dynamic, ...customModels, ...staticModelsFromConfig, ...staticModelsFromList]),
+    );
+
+    if (combined.length > 0) {
+      return combined;
     }
 
     if (selectedProviderName === 'Ollama' || selectedProviderName === 'LMStudio') {
       return selectedModelName ? [selectedModelName] : [];
     }
 
-    return [selectedModelName || 'local-model'];
-  }, [selectedProviderName, selectedModelName, discoveredModels, providerList]);
+    return selectedModelName ? [selectedModelName] : ['local-model'];
+  }, [selectedProviderName, selectedModelName, discoveredModels, providerList, allProviderSettings]);
+
+  useEffect(() => {
+    if (!open || providerList.length === 0) {
+      return;
+    }
+
+    if (!providerList.some((p) => p.name === selectedProviderName)) {
+      const nextProvider = providerList[0];
+      const nextConfig = allProviderSettings[nextProvider.name];
+
+      const nextCustom = parseConfiguredCustomModels(
+        nextConfig?.settings?.customModels || nextConfig?.settings?.OPENAI_LIKE_API_MODELS,
+      );
+      const nextFirst =
+        discoveredModels[nextProvider.name]?.[0] ||
+        nextCustom[0] ||
+        nextConfig?.staticModels?.[0]?.name ||
+        nextProvider.staticModels?.[0]?.name ||
+        '';
+
+      setSelectedProviderName(nextProvider.name);
+
+      if (nextFirst) {
+        setSelectedModelName(nextFirst);
+        persistBlogLlmSelection(nextProvider.name, nextFirst);
+      }
+
+      void probeProviderModels(nextProvider.name);
+
+      return;
+    }
+
+    if (availableModelsForProvider.length > 0 && !availableModelsForProvider.includes(selectedModelName)) {
+      const nextModel = availableModelsForProvider[0];
+      setSelectedModelName(nextModel);
+      persistBlogLlmSelection(selectedProviderName, nextModel);
+    }
+  }, [
+    open,
+    providerList,
+    selectedProviderName,
+    selectedModelName,
+    availableModelsForProvider,
+    allProviderSettings,
+    discoveredModels,
+    probeProviderModels,
+  ]);
 
   useEffect(() => {
     if (open) {
@@ -371,6 +445,24 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
       void probeProviderModels(next.providerName);
     }
   }, [open, probeProviderModels]);
+
+  useEffect(() => {
+    if (!open || typeof window === 'undefined') {
+      return undefined;
+    }
+
+    const handleSettingsOrKeyChange = () => {
+      void probeProviderModels(selectedProviderName);
+    };
+
+    window.addEventListener(PROVIDER_SETTINGS_UPDATED_EVENT, handleSettingsOrKeyChange);
+    window.addEventListener(API_KEYS_UPDATED_EVENT, handleSettingsOrKeyChange);
+
+    return () => {
+      window.removeEventListener(PROVIDER_SETTINGS_UPDATED_EVENT, handleSettingsOrKeyChange);
+      window.removeEventListener(API_KEYS_UPDATED_EVENT, handleSettingsOrKeyChange);
+    };
+  }, [open, selectedProviderName, probeProviderModels]);
 
   const metrics = useMemo(() => computeArticleMetrics(activeDraft), [activeDraft]);
   const seoAnalysis = useMemo(() => analyzeBlogSeo(activeDraft), [activeDraft]);
@@ -1623,21 +1715,30 @@ Output ONLY the revised snippet text. Do not wrap in quotes or add preamble.`;
                       onChange={(e) => {
                         const nextProvider = e.target.value;
                         const meta = providerList.find((p) => p.name === nextProvider);
-                        const staticFirst = meta?.staticModels?.[0]?.name;
+                        const nextConfig = allProviderSettings[nextProvider];
+
+                        const customFirst = parseConfiguredCustomModels(
+                          nextConfig?.settings?.customModels || nextConfig?.settings?.OPENAI_LIKE_API_MODELS,
+                        )[0];
+                        const firstKnown =
+                          discoveredModels[nextProvider]?.[0] ||
+                          customFirst ||
+                          meta?.staticModels?.[0]?.name ||
+                          nextConfig?.staticModels?.[0]?.name ||
+                          '';
+
                         setSelectedProviderName(nextProvider);
 
-                        if (staticFirst) {
-                          setSelectedModelName(staticFirst);
-                          persistBlogLlmSelection(nextProvider, staticFirst);
+                        if (firstKnown) {
+                          setSelectedModelName(firstKnown);
+                          persistBlogLlmSelection(nextProvider, firstKnown);
+                        } else {
+                          setSelectedModelName('');
                         }
 
                         setAiError(null);
-
-                        if (nextProvider === 'Ollama' || nextProvider === 'LMStudio') {
-                          void probeProviderModels(nextProvider);
-                        } else {
-                          setModelProbeStatus(null);
-                        }
+                        setModelProbeStatus(null);
+                        void probeProviderModels(nextProvider);
                       }}
                       className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-2 py-1.5 text-xs text-gray-100 focus:border-purple-500/60 focus:outline-none"
                     >
@@ -1655,9 +1756,9 @@ Output ONLY the revised snippet text. Do not wrap in quotes or add preamble.`;
                       </label>
                       <button
                         type="button"
-                        onClick={() => void probeProviderModels(selectedProviderName)}
+                        onClick={() => void probeProviderModels(selectedProviderName, { force: true })}
                         disabled={isProbingModels}
-                        title="Refresh installed models from your PC"
+                        title="Refresh models for selected provider"
                         style={{ backgroundColor: 'transparent' }}
                         className="inline-flex items-center gap-1 text-[11px] text-purple-300 hover:text-purple-200 disabled:opacity-50 cursor-pointer"
                       >
