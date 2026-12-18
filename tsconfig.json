@@ -1,6 +1,6 @@
 {
   "compilerOptions": {
-    "lib": ["DOM", "DOM.Iterable", "ESNext"],
+    "lib": ["DOM", "DOM.Iterable", "DOM.AsyncIterable", "ESNext"],
     "types": [
       "@react-router/cloudflare",
       "vite/client",
@@ -34,5 +34,15 @@
     "**/.client/**/*.ts",
     "**/.client/**/*.tsx"
   ],
-  "exclude": ["node_modules", "electron", "e2e-tests", "build", "dist"]
+  "exclude": [
+    "node_modules",
+    "electron",
+    "e2e-tests",
+    "tests/e2e",
+    "tests/preview",
+    "playwright.config.e2e.ts",
+    "playwright.config.preview.ts",
+    "build",
+    "dist"
+  ]
 }

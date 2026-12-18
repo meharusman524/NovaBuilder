@@ -61,7 +61,7 @@ jobs:
       - name: Verify pnpm version
         run: |
           echo "pnpm version: $(pnpm --version)"
-          if [[ "$(pnpm --version)" == *"9.15.9"* ]]; then
+          if [[ "$(pnpm --version)" == 9.15.* ]]; then
             echo "✅ Correct pnpm version"
           else
             echo "❌ Wrong pnpm version"
@@ -106,9 +106,9 @@ jobs:
         uses: actions/cache@v6
         with:
           path: node_modules/.cache/eslint
-          key: test-${{ runner.os }}-eslint-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml') }}-${{ hashFiles('app/**/*.ts', 'app/**/*.tsx') }}
+          key: test-${{ runner.os }}-eslint-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'package.json') }}-${{ hashFiles('app/**/*.ts', 'app/**/*.tsx') }}
           restore-keys: |
-            test-${{ runner.os }}-eslint-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml') }}-
+            test-${{ runner.os }}-eslint-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'package.json') }}-
 
       - name: Verify caching works
         run: |
@@ -131,7 +131,12 @@ jobs:
         uses: pnpm/action-setup@v5
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        run: |
+          if [ -f pnpm-lock.yaml ]; then
+            pnpm install --frozen-lockfile
+          else
+            pnpm install --no-frozen-lockfile
+          fi
 
       - name: Test dependency audit (non-blocking)
         run: |

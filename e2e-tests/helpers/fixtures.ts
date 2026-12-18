@@ -16,7 +16,7 @@ export const test = base.extend<{ readyPage: Page }>({
       {
         name: 'apiKeys',
         value: encodeURIComponent(JSON.stringify({ OpenRouter: 'test-only-key' })),
-        url: 'http://localhost:5173',
+        url: process.env.E2E_BASE_URL || 'http://localhost:3000',
       },
     ]);
     await page.route('**/api/models**', (route) =>

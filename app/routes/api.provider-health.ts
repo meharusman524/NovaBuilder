@@ -294,7 +294,7 @@ async function providerHealthAction({ context, request }: ActionFunctionArgs): P
     return toApiErrorResponse(error);
   }
 
-  const serverEnv = (context.cloudflare?.env as Record<string, string> | undefined) ?? {};
+  const serverEnv = (context.cloudflare?.env as unknown as Record<string, string> | undefined) ?? {};
   const cookieHeader = request.headers.get('Cookie');
 
   const apiKeys = {

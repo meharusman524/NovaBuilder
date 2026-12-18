@@ -261,6 +261,7 @@ describe('POST /api/provider-health & provider backend fixes', () => {
     expect(() =>
       together.getModelInstance({
         model: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
+        serverEnv: {} as Env,
         apiKeys: { Together: 'test-key' },
       }),
     ).not.toThrow();

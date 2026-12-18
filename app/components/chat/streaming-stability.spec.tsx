@@ -67,7 +67,7 @@ describe('streaming UI update depth stability', () => {
 
   const assertNoMaximumUpdateDepth = () => {
     const errors = consoleErrorSpy.mock.calls.flat().map(String);
-    expect(errors.some((entry) => entry.includes('Maximum update depth exceeded'))).toBe(false);
+    expect(errors.some((entry: string) => entry.includes('Maximum update depth exceeded'))).toBe(false);
   };
 
   it('renders non-bundled Artifact with streaming actions without triggering update depth errors', () => {

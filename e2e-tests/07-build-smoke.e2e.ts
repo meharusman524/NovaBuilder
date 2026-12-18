@@ -57,7 +57,7 @@ const test = base.extend({
       {
         name: 'apiKeys',
         value: encodeURIComponent(JSON.stringify({ 'replay-test': 'smokeTest' })),
-        url: process.env.E2E_BASE_URL || 'http://localhost:5173',
+        url: process.env.E2E_BASE_URL || 'http://localhost:3000',
       },
     ]);
 

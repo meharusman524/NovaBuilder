@@ -36,8 +36,8 @@ export default class OpenAILikeProvider extends BaseProvider {
       super({
         name: customConfig.name,
         displayName: customConfig.displayName || customConfig.name,
-        baseUrl: customConfig.baseUrl,
         config: {
+          baseUrl: customConfig.baseUrl,
           baseUrlKey: `${envPrefix}_API_BASE_URL`,
           apiTokenKey: customConfig.apiTokenKey || `${envPrefix}_API_KEY`,
         },

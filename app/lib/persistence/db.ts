@@ -126,7 +126,7 @@ function sanitizeChatRecord(raw: unknown): ChatHistoryItem | undefined {
       record.metadata && typeof record.metadata === 'object' ? (record.metadata as IChatMetadata) : undefined;
   }
 
-  return healed as ChatHistoryItem;
+  return healed as unknown as ChatHistoryItem;
 }
 
 export async function getAllChatRecords(db: IDBDatabase): Promise<ChatHistoryItem[]> {

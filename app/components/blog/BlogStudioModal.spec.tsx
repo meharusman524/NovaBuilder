@@ -41,7 +41,7 @@ describe('BlogStudioModal UI & publishing flows', () => {
       </MemoryRouter>,
     );
 
-    const languageSelect = screen.getByLabelText('Output Language') as HTMLSelectElement;
+    const languageSelect = screen.getByLabelText('Output Language') as unknown as HTMLSelectElement;
     expect(languageSelect.value).toBe('English');
     fireEvent.change(languageSelect, { target: { value: 'Urdu' } });
     expect(languageSelect.value).toBe('Urdu');
@@ -121,8 +121,8 @@ describe('BlogStudioModal UI & publishing flows', () => {
         </MemoryRouter>,
       );
 
-      const providerSelect = screen.getByLabelText('AI Provider') as HTMLSelectElement;
-      const modelSelect = screen.getByLabelText('Model') as HTMLSelectElement;
+      const providerSelect = screen.getByLabelText('AI Provider') as unknown as HTMLSelectElement;
+      const modelSelect = screen.getByLabelText('Model') as unknown as HTMLSelectElement;
 
       expect(providerSelect).toBeTruthy();
       expect(modelSelect).toBeTruthy();
@@ -413,7 +413,7 @@ describe('BlogStudioModal UI & publishing flows', () => {
       expect(screen.getByText(/Google Blogger Connected · Auto-Refresh Active/)).toBeTruthy();
     });
 
-    const blogSelect = screen.getByLabelText('Select & Save Your Blogger Site') as HTMLSelectElement;
+    const blogSelect = screen.getByLabelText('Select & Save Your Blogger Site') as unknown as HTMLSelectElement;
     expect(blogSelect.value).toBe('88776655');
     expect((screen.getByLabelText(/Blogger Blog ID/) as HTMLInputElement).value).toBe('88776655');
     expect(localStorage.getItem('novabuilder_blogger_site_prefs_v1')).toContain('88776655');
@@ -582,7 +582,7 @@ describe('BlogStudioModal UI & publishing flows', () => {
         </MemoryRouter>,
       );
 
-      const providerSelect = screen.getByLabelText('AI Provider') as HTMLSelectElement;
+      const providerSelect = screen.getByLabelText('AI Provider') as unknown as HTMLSelectElement;
       const optionValues = Array.from(providerSelect.options).map((o) => o.value);
 
       // Disabled Anthropic must not appear; only enabled Groq + Free AI appear
@@ -591,14 +591,15 @@ describe('BlogStudioModal UI & publishing flows', () => {
       fireEvent.change(providerSelect, { target: { value: 'free-ai' } });
 
       await waitFor(() => {
-        const modelSelect = screen.getByLabelText('Model') as HTMLSelectElement;
+        const modelSelect = screen.getByLabelText('Model') as unknown as HTMLSelectElement;
         const modelOptions = Array.from(modelSelect.options).map((o) => o.value);
         expect(modelOptions).toContain('free-gpt-4o');
         expect(modelOptions).toContain('free-deepseek-r1');
         expect(modelSelect.value).toBe('free-gpt-4o');
       });
 
-      const customModelCall = fetchMock.mock.calls.find(([url]) => String(url).includes('/api/models/free-ai'));
+      const customModelCall = fetchMock.mock.calls.find(([url]) => String(url).includes('/api/models/free-ai')) as
+        [RequestInfo | URL, RequestInit?] | undefined;
       expect(customModelCall).toBeTruthy();
 
       const headers = (customModelCall?.[1]?.headers || {}) as Record<string, string>;

@@ -50,9 +50,9 @@ export default defineConfig({
   workers: 1,
   reporter: [['html', { outputFolder: 'playwright-report' }], ['list'], ['json', { outputFile: 'test-results.json' }]],
   use: {
-    baseURL: process.env.E2E_BASE_URL || 'http://localhost:5173',
+    baseURL: process.env.E2E_BASE_URL || 'http://localhost:3000',
     // Note: Even if E2E_BASE_URL points to a remote app, webServer below still
-    // starts a local dev server at localhost:5173. To test against a truly remote
+    // starts a local dev server at localhost:3000. To test against a truly remote
     // instance, comment out the webServer section below.
     trace: 'on-first-retry',
     screenshot: 'only-on-failure',
@@ -62,7 +62,7 @@ export default defineConfig({
   },
   webServer: {
     command: 'pnpm run dev',
-    url: 'http://localhost:5173',
+    url: 'http://localhost:3000',
     reuseExistingServer: true,
     timeout: 120000,
     stdout: 'pipe',

@@ -133,8 +133,8 @@ export function withAgentToolCallRecovery(
                   value.type === 'tool-call' &&
                   (!choice ||
                     choice.type === 'required' ||
-                    choice.type === 'tool' ||
-                    value.toolName === choice.toolName)
+                    choice.type === 'auto' ||
+                    (choice.type === 'tool' && value.toolName === choice.toolName))
                 ) {
                   satisfied = true;
                 }
@@ -171,7 +171,7 @@ export function withAgentToolCallRecovery(
                   .map((part) => part.delta)
                   .join('');
 
-                const effectiveChoice = choice ?? { type: 'required' as const };
+                const effectiveChoice = choice?.type === 'tool' ? choice : ({ type: 'required' } as const);
 
                 let calls = recoverJsonToolCalls(text, params.tools, effectiveChoice);
 

@@ -43,7 +43,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ steps.pnpm-cache.outputs.STORE_PATH }}
-          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml', '**/package.json') }}
           restore-keys: |
             ${{ runner.os }}-pnpm-store-
 
@@ -99,7 +99,8 @@ jobs:
       - name: Commit and Tag Release
         run: |
           git pull
-          git add package.json pnpm-lock.yaml changelog.md
+          git add package.json changelog.md
+          if [ -f pnpm-lock.yaml ]; then git add pnpm-lock.yaml; fi
           git commit -m "chore: release version ${{ steps.bump_version.outputs.new_version }}"
           git tag "v${{ steps.bump_version.outputs.new_version }}"
           git push

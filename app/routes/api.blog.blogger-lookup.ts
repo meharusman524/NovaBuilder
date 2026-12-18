@@ -23,7 +23,7 @@ export async function loader({ request, context }: LoaderFunctionArgs) {
       throw new ValidationError(error instanceof Error ? error.message : 'Enter a valid public https:// Blogger URL.');
     }
 
-    const env = getBloggerEnv(context?.cloudflare?.env as Record<string, unknown> | undefined);
+    const env = getBloggerEnv(context?.cloudflare?.env as unknown as Record<string, unknown> | undefined);
     const { sessionId } = readBloggerCookies(request);
 
     const sessionToken = await getValidBloggerAccessToken(sessionId, {

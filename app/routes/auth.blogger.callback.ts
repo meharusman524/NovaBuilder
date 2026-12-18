@@ -22,7 +22,7 @@ export async function loader({ request, context }: LoaderFunctionArgs) {
   const { stateNonce } = readBloggerCookies(request);
 
   const clearStateCookieHeader = buildBloggerStateCookieHeader('', 0);
-  const env = getBloggerEnv(context?.cloudflare?.env as Record<string, unknown> | undefined);
+  const env = getBloggerEnv(context?.cloudflare?.env as unknown as Record<string, unknown> | undefined);
 
   if (oauthError || !code || !consumeBloggerOAuthState(state, stateNonce)) {
     const headers = new Headers({

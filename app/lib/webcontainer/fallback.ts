@@ -692,10 +692,19 @@ function createFallbackShellProcess(
     },
   });
 
+  const emptyStream = () =>
+    new ReadableStream<string>({
+      start(controller) {
+        controller.close();
+      },
+    });
+
   return {
     exit,
     input,
     output,
+    stdout: emptyStream(),
+    stderr: emptyStream(),
     kill() {
       if (!closed) {
         closed = true;
@@ -739,6 +748,25 @@ export function createFallbackWebContainer(): WebContainer {
     }
   };
 
+  let nextIno = 1;
+
+  const pathInos = new Map<string, number>();
+
+  const createWatchEvent = (event: Omit<PathWatcherEvent, 'mtime' | 'ino'>): PathWatcherEvent => {
+    let ino = pathInos.get(event.path);
+
+    if (ino === undefined) {
+      ino = nextIno++;
+      pathInos.set(event.path, ino);
+    }
+
+    return {
+      ...event,
+      mtime: Date.now(),
+      ino,
+    };
+  };
+
   const ensureParentDirs = (relativePath: string, events: PathWatcherEvent[]) => {
     const parts = relativePath.split('/').filter(Boolean);
 
@@ -749,10 +777,12 @@ export function createFallbackWebContainer(): WebContainer {
 
       if (!entries.has(current)) {
         entries.set(current, { type: 'dir' });
-        events.push({
-          type: 'add_dir',
-          path: toAbsolutePath(current, workdir),
-        });
+        events.push(
+          createWatchEvent({
+            type: 'add_dir',
+            path: toAbsolutePath(current, workdir),
+          }),
+        );
       }
     }
   };
@@ -764,10 +794,12 @@ export function createFallbackWebContainer(): WebContainer {
       if ('directory' in node) {
         if (!entries.has(nextRelative)) {
           entries.set(nextRelative, { type: 'dir' });
-          events.push({
-            type: 'add_dir',
-            path: toAbsolutePath(nextRelative, workdir),
-          });
+          events.push(
+            createWatchEvent({
+              type: 'add_dir',
+              path: toAbsolutePath(nextRelative, workdir),
+            }),
+          );
         }
 
         writeTree(node.directory, nextRelative, events);
@@ -777,11 +809,13 @@ export function createFallbackWebContainer(): WebContainer {
         const existed = entries.has(nextRelative);
         const content = toUint8Array(node.file.contents);
         entries.set(nextRelative, { type: 'file', content });
-        events.push({
-          type: existed ? 'change' : 'add_file',
-          path: toAbsolutePath(nextRelative, workdir),
-          buffer: content,
-        });
+        events.push(
+          createWatchEvent({
+            type: existed ? 'change' : 'add_file',
+            path: toAbsolutePath(nextRelative, workdir),
+            buffer: content,
+          }),
+        );
       }
     }
   };
@@ -806,10 +840,12 @@ export function createFallbackWebContainer(): WebContainer {
 
           if (!entries.has(current)) {
             entries.set(current, { type: 'dir' });
-            events.push({
-              type: 'add_dir',
-              path: toAbsolutePath(current, workdir),
-            });
+            events.push(
+              createWatchEvent({
+                type: 'add_dir',
+                path: toAbsolutePath(current, workdir),
+              }),
+            );
           }
         }
 
@@ -821,10 +857,10 @@ export function createFallbackWebContainer(): WebContainer {
       if (!entries.has(relative)) {
         entries.set(relative, { type: 'dir' });
         emitWatchEvents([
-          {
+          createWatchEvent({
             type: 'add_dir',
             path: toAbsolutePath(relative, workdir),
-          },
+          }),
         ]);
       }
 
@@ -844,11 +880,13 @@ export function createFallbackWebContainer(): WebContainer {
       const existed = entries.has(relative);
       const content = toUint8Array(data);
       entries.set(relative, { type: 'file', content });
-      events.push({
-        type: existed ? 'change' : 'add_file',
-        path: toAbsolutePath(relative, workdir),
-        buffer: content,
-      });
+      events.push(
+        createWatchEvent({
+          type: existed ? 'change' : 'add_file',
+          path: toAbsolutePath(relative, workdir),
+          buffer: content,
+        }),
+      );
       emitWatchEvents(events);
     },
 
@@ -938,18 +976,18 @@ export function createFallbackWebContainer(): WebContainer {
         }
 
         emitWatchEvents([
-          {
+          createWatchEvent({
             type: 'remove_dir',
             path: toAbsolutePath(relative, workdir),
-          },
+          }),
         ]);
       } else {
         entries.delete(relative);
         emitWatchEvents([
-          {
+          createWatchEvent({
             type: 'remove_file',
             path: toAbsolutePath(relative, workdir),
-          },
+          }),
         ]);
       }
     },
@@ -1000,10 +1038,12 @@ export function createFallbackWebContainer(): WebContainer {
 
       if (base && !entries.has(base)) {
         entries.set(base, { type: 'dir' });
-        events.push({
-          type: 'add_dir',
-          path: toAbsolutePath(base, workdir),
-        });
+        events.push(
+          createWatchEvent({
+            type: 'add_dir',
+            path: toAbsolutePath(base, workdir),
+          }),
+        );
       }
 
       writeTree(snapshotOrTree, base, events);

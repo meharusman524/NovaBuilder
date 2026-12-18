@@ -186,7 +186,11 @@ async function llmCallAction({ context, request }: ActionFunctionArgs) {
   } else {
     try {
       const models = await getModelList({ apiKeys, providerSettings, serverEnv: context.cloudflare?.env as any });
-      const llmManager = LLMManager.getInstance((context.cloudflare?.env as Record<string, string>) || import.meta.env);
+
+      const llmManager = LLMManager.getInstance(
+        (context.cloudflare?.env as unknown as Record<string, string>) || import.meta.env,
+      );
+
       const providerInfo = llmManager.getProvider(providerName, providerSettings);
 
       if (!providerInfo) {

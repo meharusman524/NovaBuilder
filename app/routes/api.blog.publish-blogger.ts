@@ -114,7 +114,7 @@ export async function action({ request, context }: ActionFunctionArgs) {
       throw new ValidationError('Article title and content are required before publishing.');
     }
 
-    const env = getBloggerEnv(context?.cloudflare?.env as Record<string, unknown> | undefined);
+    const env = getBloggerEnv(context?.cloudflare?.env as unknown as Record<string, unknown> | undefined);
     const { sessionId } = readBloggerCookies(request);
 
     let accessToken = manualAccessToken;

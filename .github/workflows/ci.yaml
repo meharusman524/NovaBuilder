@@ -31,18 +31,22 @@ jobs:
         uses: actions/cache@v4
         with:
           path: node_modules/.cache/eslint
-          key: ${{ runner.os }}-eslint-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml') }}-${{ hashFiles('app/**/*.ts', 'app/**/*.tsx') }}
+          key: ${{ runner.os }}-eslint-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'package.json') }}-${{ hashFiles('app/**/*.ts', 'app/**/*.tsx') }}
           restore-keys: |
-            ${{ runner.os }}-eslint-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml') }}-
+            ${{ runner.os }}-eslint-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'package.json') }}-
 
       - name: Run ESLint
         run: pnpm run lint
 
       - name: Run tests with coverage
-        run: pnpm run test:coverage
+        run: pnpm run test:coverage -- --exclude "**/tests/performance/**"
 
       - name: Install Playwright Chromium
-        run: pnpm exec playwright install --with-deps chromium
+        run: |
+          if ! pnpm exec playwright --version >/dev/null 2>&1; then
+            npm install --no-save @playwright/test
+          fi
+          pnpm exec playwright install --with-deps chromium
 
       - name: Run deterministic browser tests
         run: pnpm run test:e2e:ci

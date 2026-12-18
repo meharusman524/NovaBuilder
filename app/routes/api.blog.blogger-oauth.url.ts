@@ -12,7 +12,7 @@ export async function loader({ request, context }: LoaderFunctionArgs) {
     return Response.json({ error: 'Method not allowed' }, { status: 405 });
   }
 
-  const env = getBloggerEnv(context?.cloudflare?.env as Record<string, unknown> | undefined);
+  const env = getBloggerEnv(context?.cloudflare?.env as unknown as Record<string, unknown> | undefined);
   const callbackUrl = getBloggerRedirectUri(env.appUrl);
 
   if (!env.configured) {

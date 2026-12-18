@@ -2,7 +2,7 @@
   "ci": {
     "collect": {
       "startServerCommand": "pnpm run start",
-      "url": ["http://localhost:5173"],
+      "url": ["http://localhost:3000"],
       "numberOfRuns": 3
     },
     "assert": {

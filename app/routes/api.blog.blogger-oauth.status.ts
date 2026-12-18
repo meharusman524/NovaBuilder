@@ -8,7 +8,7 @@ import {
 } from '~/lib/.server/blog/bloggerOAuth';
 
 export async function loader({ request, context }: LoaderFunctionArgs) {
-  const env = getBloggerEnv(context?.cloudflare?.env as Record<string, unknown> | undefined);
+  const env = getBloggerEnv(context?.cloudflare?.env as unknown as Record<string, unknown> | undefined);
   const callbackUrl = getBloggerRedirectUri(env.appUrl);
   const { sessionId } = readBloggerCookies(request);
 

@@ -358,7 +358,7 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
     return PROVIDER_LIST.map((p) => ({
       name: p.name,
       displayName: p.displayName || p.name,
-      isCustom: p.isCustom || false,
+      isCustom: (p as { isCustom?: boolean }).isCustom || false,
       staticModels: p.staticModels || [],
     }));
   }, [allProviderSettings]);
@@ -1176,18 +1176,18 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
               ? `Fix grammatical errors, awkward phrasing, and flow in this text: "${text}"`
               : `Humanize this text so it sounds warm, authentic, natural, and conversational: "${text}"`;
 
-      const prompt = `You are an expert editor polishing a specific snippet of text in a blog article.
-Target language: ${activeDraft.language}
-Tone: ${activeDraft.tone}
+      const customInstruction = `${instruction}
 
-Original snippet:
-${text}
+Output ONLY the revised snippet text inside "body". Do not wrap in quotes or add preamble.`;
 
-Task: ${instruction}
+      const rewritten = await rewriteBlogSection(
+        activeDraft,
+        { ...sec, body: text },
+        'custom',
+        customInstruction,
+        activeLlm,
+      );
 
-Output ONLY the revised snippet text. Do not wrap in quotes or add preamble.`;
-
-      const rewritten = await generateSingleBlogSection(activeDraft, prompt, activeLlm);
       const cleaned = rewritten.body.trim();
 
       if (cleaned) {

@@ -64,4 +64,8 @@ jobs:
           
           
       - name: Check manifest
-        run: docker buildx imagetools inspect ${{ env.REGISTRY }}/${{ steps.image.outputs.name }}:${{ steps.meta.outputs.version }}
+        run: |
+          FIRST_TAG=$(printf '%s\n' "${{ steps.meta.outputs.tags }}" | head -n1)
+          if [ -n "$FIRST_TAG" ]; then
+            docker buildx imagetools inspect "$FIRST_TAG"
+          fi

@@ -17,14 +17,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends git \
 ARG VITE_PUBLIC_APP_URL
 ENV VITE_PUBLIC_APP_URL=${VITE_PUBLIC_APP_URL}
 
-# Install deps efficiently
-COPY package.json pnpm-lock.yaml* pnpm-workspace.yaml ./
-RUN pnpm fetch
+# Install deps efficiently (supports both locked and lockfile-free builds)
+COPY package.json pnpm-lock.yaml* pnpm-workspace.yaml* ./
+RUN if [ -f pnpm-lock.yaml ]; then pnpm fetch; fi
 
 # Copy source and build
 COPY . .
 # install with dev deps (needed to build)
-RUN pnpm install --offline --frozen-lockfile
+RUN if [ -f pnpm-lock.yaml ]; then pnpm install --offline --frozen-lockfile; else pnpm install --no-frozen-lockfile; fi
 
 # Build the Remix app (SSR + client)
 RUN NODE_OPTIONS=--max-old-space-size=4096 pnpm run build
