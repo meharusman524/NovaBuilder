@@ -1,13 +1,23 @@
 import { useStore } from '@nanostores/react';
 import { motion } from 'framer-motion';
-import { Activity, Cpu, Key, Link, Plus, Trash2 } from 'lucide-react';
+import {
+  Activity,
+  Bot,
+  Brain,
+  Cloud,
+  Code2,
+  Cpu,
+  GitBranch,
+  Globe,
+  Key,
+  Link,
+  Plus,
+  Search,
+  Sparkles,
+  Trash2,
+  type LucideIcon,
+} from 'lucide-react';
 import React, { useEffect, useState, useCallback } from 'react';
-import type { IconType } from 'react-icons';
-import { BiCodeBlock, BiChip } from 'react-icons/bi';
-import { BsRobot, BsCloud } from 'react-icons/bs';
-import { FaCloud, FaBrain } from 'react-icons/fa';
-import { SiGoogle, SiGithub, SiHuggingface, SiPerplexity } from 'react-icons/si';
-import { TbBrain, TbCloudComputing } from 'react-icons/tb';
 import { toast } from 'react-toastify';
 import { AddCustomProviderModal } from '~/components/@settings/tabs/providers/AddCustomProviderModal';
 import HealthStatusBadge from '~/components/@settings/tabs/providers/local/HealthStatusBadge';
@@ -48,27 +58,27 @@ type ProviderName =
   | 'Z.ai';
 
 // Update the PROVIDER_ICONS type to use the ProviderName type
-const PROVIDER_ICONS: Partial<Record<ProviderName, IconType>> = {
-  AmazonBedrock: FaCloud,
-  Anthropic: FaBrain,
-  Cerebras: BiChip,
-  Cohere: BiChip,
-  Deepseek: BiCodeBlock,
-  Fireworks: FaCloud,
-  Github: SiGithub,
-  Google: SiGoogle,
-  Groq: BsCloud,
-  HuggingFace: SiHuggingface,
-  Hyperbolic: TbCloudComputing,
-  Mistral: TbBrain,
-  Moonshot: BsCloud,
-  OpenAI: BsRobot,
-  OpenRouter: FaCloud,
-  Perplexity: SiPerplexity,
-  Together: BsCloud,
-  XAI: BsRobot,
-  xAI: BsRobot,
-  'Z.ai': BsRobot,
+const PROVIDER_ICONS: Partial<Record<ProviderName, LucideIcon>> = {
+  AmazonBedrock: Cloud,
+  Anthropic: Brain,
+  Cerebras: Cpu,
+  Cohere: Cpu,
+  Deepseek: Code2,
+  Fireworks: Cloud,
+  Github: GitBranch,
+  Google: Globe,
+  Groq: Cloud,
+  HuggingFace: Sparkles,
+  Hyperbolic: Cloud,
+  Mistral: Brain,
+  Moonshot: Cloud,
+  OpenAI: Bot,
+  OpenRouter: Cloud,
+  Perplexity: Search,
+  Together: Cloud,
+  XAI: Bot,
+  xAI: Bot,
+  'Z.ai': Bot,
 };
 
 // Update PROVIDER_DESCRIPTIONS to use the same type
@@ -280,7 +290,7 @@ const CloudProvidersTab = () => {
                 'text-purple-500',
               )}
             >
-              <TbCloudComputing className="w-5 h-5" />
+              <Cloud className="w-5 h-5" />
             </div>
             <div>
               <h4 className="text-md font-medium text-bolt-elements-textPrimary">Cloud providers</h4>
@@ -344,7 +354,7 @@ const CloudProvidersTab = () => {
                     )}
                   >
                     <div className="w-6 h-6">
-                      {React.createElement(PROVIDER_ICONS[provider.name as ProviderName] || BsRobot, {
+                      {React.createElement(PROVIDER_ICONS[provider.name as ProviderName] || Bot, {
                         className: 'w-full h-full',
                         'aria-label': `${title} logo`,
                       })}

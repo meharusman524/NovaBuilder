@@ -5,8 +5,7 @@
       "@react-router/cloudflare",
       "vite/client",
       "@cloudflare/workers-types",
-      "@types/dom-speech-recognition",
-      "electron"
+      "@types/dom-speech-recognition"
     ],
     "isolatedModules": true,
     "esModuleInterop": true,
@@ -34,5 +33,6 @@
     "**/.server/**/*.tsx",
     "**/.client/**/*.ts",
     "**/.client/**/*.tsx"
-  ]
+  ],
+  "exclude": ["node_modules", "electron", "e2e-tests", "build", "dist"]
 }

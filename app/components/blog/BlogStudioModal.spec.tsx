@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BlogStudioModal } from '~/components/blog/BlogStudioModal';
+import { blogAnalyticsStore, resetBlogAnalytics } from '~/lib/blog/blogAnalyticsStore';
 import { blogDraftsStore } from '~/lib/blog/blogDraftStore';
 import { workbenchStore } from '~/lib/stores/workbench';
 import { WORK_DIR } from '~/utils/constants';
@@ -11,6 +12,7 @@ describe('BlogStudioModal UI & publishing flows', () => {
   beforeEach(() => {
     localStorage.clear();
     blogDraftsStore.set([]);
+    resetBlogAnalytics();
     workbenchStore.files.set({});
     vi.stubGlobal(
       'ResizeObserver',
@@ -316,6 +318,54 @@ describe('BlogStudioModal UI & publishing flows', () => {
     });
   });
 
+  it('tracks article views, reading time, and keyword rankings in the Dashboard tab', async () => {
+    render(
+      <MemoryRouter>
+        <BlogStudioModal open={true} onClose={vi.fn()} initialTopic="React Edge Analytics" />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Dashboard' }));
+
+    expect(screen.getByRole('region', { name: 'Key performance metrics' })).toBeTruthy();
+    expect(screen.getByRole('region', { name: 'Article performance table' })).toBeTruthy();
+    expect(screen.getByRole('region', { name: 'Keyword rankings tracker' })).toBeTruthy();
+
+    // Log a snapshot with views, reading time, and a keyword ranking
+    fireEvent.click(screen.getByRole('button', { name: 'Log Snapshot' }));
+    fireEvent.change(screen.getByLabelText('Article Views'), { target: { value: '420' } });
+    fireEvent.change(screen.getByLabelText('Average reading minutes'), { target: { value: '4' } });
+    fireEvent.change(screen.getByLabelText('Average reading seconds'), { target: { value: '15' } });
+    fireEvent.change(screen.getByLabelText('Optional Keyword Rank Update'), {
+      target: { value: 'react edge analytics' },
+    });
+    fireEvent.change(screen.getByLabelText('SERP Position (#)'), { target: { value: '5' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Snapshot' }));
+
+    await waitFor(() => {
+      expect(screen.getAllByText('420').length).toBeGreaterThanOrEqual(1);
+      expect(screen.getAllByText('4m 15s').length).toBeGreaterThanOrEqual(1);
+      expect(screen.getAllByText('#5').length).toBeGreaterThanOrEqual(1);
+    });
+
+    // Update rank inline and verify delta appears
+    fireEvent.click(screen.getByRole('button', { name: 'Update rank for react edge analytics' }));
+    fireEvent.change(screen.getByLabelText('Edit rank for react edge analytics'), { target: { value: '2' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save rank for react edge analytics' }));
+
+    await waitFor(() => {
+      expect(screen.getAllByText('#2').length).toBeGreaterThanOrEqual(1);
+      expect(screen.getByText('+3')).toBeTruthy();
+      expect(Object.keys(blogAnalyticsStore.get()).length).toBeGreaterThan(0);
+    });
+
+    // Reset and verify empty onboarding + Load Sample Data works
+    fireEvent.click(screen.getByRole('button', { name: 'Reset Data' }));
+    expect(screen.getByRole('button', { name: 'Load Sample Tracking Data' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Load Sample Tracking Data' }));
+    expect(screen.getByRole('button', { name: 'Reset Data' })).toBeTruthy();
+  });
+
   it('persists saved Blogger Blog ID and supports connected Google OAuth blog selection with posting options', async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const urlStr = String(input);
@@ -386,5 +436,85 @@ describe('BlogStudioModal UI & publishing flows', () => {
 
     // After publishing once, draft remembers postId and offers Update on Blogger
     expect(screen.getByRole('button', { name: 'Update on Blogger' })).toBeTruthy();
+  });
+
+  it('validates Blogger Blog ID & credentials client-side, supports URL lookup, and never persists secrets in localStorage', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const urlStr = String(input);
+
+      if (urlStr.includes('/api/blog/blogger-oauth/status')) {
+        return {
+          ok: true,
+          json: async () => ({
+            configured: true,
+            hasApiKey: false,
+            callbackUrl: 'https://ais.example.run.app/auth/blogger/callback',
+            connected: false,
+            hasRefreshToken: false,
+            blogs: [],
+          }),
+        } as Response;
+      }
+
+      if (urlStr.includes('/api/blog/blogger-lookup')) {
+        return {
+          ok: true,
+          json: async () => ({
+            id: '11223344',
+            name: 'Lookup Engineering Blog',
+            url: 'https://lookup-eng.blogspot.com/',
+          }),
+        } as Response;
+      }
+
+      return { ok: true, json: async () => ({}) } as Response;
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <MemoryRouter>
+        <BlogStudioModal open={true} onClose={vi.fn()} initialTopic="Blogger Lookup & Validation" />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'WordPress & Blogger' }));
+
+    // Clicking Upload without Blog ID fails client-side validation before POSTing /api/blog/publish-blogger
+    fireEvent.click(screen.getByRole('button', { name: 'Upload to Blogger' }));
+
+    const blogIdAlert = await screen.findByRole('alert');
+    expect(blogIdAlert.textContent).toMatch(/Blogger Blog ID/i);
+    expect(fetchMock).not.toHaveBeenCalledWith('/api/blog/publish-blogger', expect.anything());
+
+    // Look up blog ID by public Blogger URL
+    fireEvent.change(screen.getByLabelText('Find Site by Public Blog URL'), {
+      target: { value: 'https://lookup-eng.blogspot.com' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Find Blog ID' }));
+
+    await waitFor(() => {
+      expect((screen.getByLabelText(/Blogger Blog ID/) as HTMLInputElement).value).toBe('11223344');
+    });
+
+    // Clicking Upload without OAuth connection or manual token fails client-side validation
+    fireEvent.click(screen.getByRole('button', { name: 'Upload to Blogger' }));
+
+    const authAlert = await screen.findByRole('alert');
+    expect(authAlert.textContent).toMatch(/OAuth Access Token/i);
+    expect(fetchMock).not.toHaveBeenCalledWith('/api/blog/publish-blogger', expect.anything());
+
+    // Entering secrets in memory and saving site selection never writes tokens/keys to localStorage
+    fireEvent.change(screen.getByLabelText(/Google OAuth Access Token/), {
+      target: { value: 'ya29.secret-in-memory-token' },
+    });
+    fireEvent.change(screen.getByLabelText(/Google Blogger API Key/), {
+      target: { value: 'AIzaSySecretKey123' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Site Selection' }));
+
+    const storedPrefs = localStorage.getItem('novabuilder_blogger_site_prefs_v1') || '';
+    expect(storedPrefs).toContain('11223344');
+    expect(storedPrefs).not.toContain('ya29.secret-in-memory-token');
+    expect(storedPrefs).not.toContain('AIzaSySecretKey123');
   });
 });

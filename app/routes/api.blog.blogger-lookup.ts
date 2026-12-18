@@ -31,24 +31,52 @@ export async function loader({ request, context }: LoaderFunctionArgs) {
       clientSecret: env.clientSecret,
     });
 
+    const buildLookupRequest = (targetBlogUrl: string) => {
+      const parsedTarget = new URL(targetBlogUrl);
+
+      const dashboardMatch = parsedTarget.pathname.match(
+        /\/blog\/(?:posts|pages|comments|stats|earnings|layout|themes|settings)\/(\d+)/i,
+      );
+      const directBlogId =
+        dashboardMatch?.[1] || parsedTarget.searchParams.get('blogID') || parsedTarget.searchParams.get('blogId');
+
+      const lookupUrl =
+        directBlogId && /^\d{3,64}$/.test(directBlogId.trim())
+          ? new URL(`https://www.googleapis.com/blogger/v3/blogs/${encodeURIComponent(directBlogId.trim())}`)
+          : new URL('https://www.googleapis.com/blogger/v3/blogs/byurl');
+
+      if (!(directBlogId && /^\d{3,64}$/.test(directBlogId.trim()))) {
+        lookupUrl.searchParams.set('url', targetBlogUrl);
+      }
+
+      if (!sessionToken && env.apiKey) {
+        lookupUrl.searchParams.set('key', env.apiKey);
+      }
+
+      return lookupUrl;
+    };
+
     const headers: Record<string, string> = {
       Accept: 'application/json',
     };
 
-    const lookupUrl = new URL('https://www.googleapis.com/blogger/v3/blogs/byurl');
-    lookupUrl.searchParams.set('url', safeBlogUrl);
-
     if (sessionToken) {
       headers.Authorization = `Bearer ${sessionToken.accessToken}`;
-    } else if (env.apiKey) {
-      lookupUrl.searchParams.set('key', env.apiKey);
-    } else {
+    } else if (!env.apiKey) {
       throw new ValidationError(
         'Connect Google Blogger or configure GOOGLE_BLOGGER_API_KEY in Settings > Secrets to look up a Blog ID by URL.',
       );
     }
 
-    const response = await fetch(lookupUrl.toString(), { headers });
+    let response = await fetch(buildLookupRequest(safeBlogUrl).toString(), { headers });
+
+    if (response.status === 404) {
+      const originUrl = new URL(safeBlogUrl).origin;
+
+      if (originUrl !== safeBlogUrl) {
+        response = await fetch(buildLookupRequest(originUrl).toString(), { headers });
+      }
+    }
 
     const payload = (await response.json().catch(() => ({}))) as {
       id?: string;
@@ -59,10 +87,12 @@ export async function loader({ request, context }: LoaderFunctionArgs) {
     };
 
     if (!response.ok || !payload.id) {
-      return Response.json(
-        { error: payload.error?.message || `Could not find a Blogger site at ${safeBlogUrl}.` },
-        { status: response.status >= 400 ? response.status : 404 },
-      );
+      const errorMessage =
+        response.status === 404 || payload.error?.message === 'Requested entity was not found.'
+          ? `No Blogger site was found at ${safeBlogUrl}. Enter your public Blogspot URL (for example, https://yourblog.blogspot.com) or paste your numeric Blog ID directly.`
+          : payload.error?.message || `Could not find a Blogger site at ${safeBlogUrl}.`;
+
+      return Response.json({ error: errorMessage }, { status: response.status >= 400 ? response.status : 404 });
     }
 
     return Response.json({

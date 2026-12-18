@@ -17,8 +17,6 @@ export interface SavedBloggerSitePrefs {
   blogId: string;
   blogName?: string;
   blogUrl?: string;
-  accessToken?: string;
-  apiKey?: string;
 }
 
 export interface SavedWordPressSitePrefs {
@@ -69,16 +67,84 @@ export function createId(prefix = 'blog'): string {
 }
 
 export function slugifyTitle(value: string): string {
-  const normalized = value
+  const trimmed = value.trim();
+
+  if (!trimmed) {
+    return 'untitled-article';
+  }
+
+  const normalized = trimmed
     .toLowerCase()
-    .trim()
     .replace(/['’"]/g, '')
-    .replace(/[^a-z0-9\s-]/g, '-')
+    .replace(/[^\p{L}\p{N}\s-]/gu, '-')
     .replace(/\s+/g, '-')
     .replace(/-+/g, '-')
     .replace(/^-|-$/g, '');
 
-  return normalized || 'untitled-article';
+  return normalized || `article-${Date.now().toString(36)}`;
+}
+
+export function isRtlLanguage(lang?: BlogLanguage | string): boolean {
+  const lower = (lang || '').toLowerCase();
+  return lower === 'urdu' || lower === 'arabic';
+}
+
+export function compileDraftToJsonLd(draft: BlogArticleDraft): string {
+  const coverUrl =
+    sanitizeCoverImageUrl(draft.coverImage) || `https://picsum.photos/seed/${slugifyTitle(draft.slug)}/1200/630`;
+
+  const articleSchema = {
+    '@context': 'https://schema.org',
+    '@type': 'Article',
+    headline: draft.title,
+    description: draft.metaDescription || draft.excerpt,
+    image: coverUrl,
+    author: {
+      '@type': 'Person',
+      name: draft.author || 'NovaBuilder Editorial',
+    },
+    datePublished: draft.updatedAt,
+    dateModified: draft.updatedAt,
+    mainEntityOfPage: {
+      '@type': 'WebPage',
+      '@id': `https://yourblog.com/blog/${draft.slug}`,
+    },
+  };
+
+  const faqSection = draft.sections.find(
+    (s) => s.kind === 'faq' || s.heading.toLowerCase().includes('faq') || s.heading.toLowerCase().includes('questions'),
+  );
+
+  let faqSchema: Record<string, unknown> | null = null;
+
+  if (faqSection) {
+    faqSchema = {
+      '@context': 'https://schema.org',
+      '@type': 'FAQPage',
+      mainEntity: [
+        {
+          '@type': 'Question',
+          name: faqSection.heading,
+          acceptedAnswer: {
+            '@type': 'Answer',
+            text: faqSection.body,
+          },
+        },
+      ],
+    };
+  }
+
+  const scripts = [JSON.stringify(articleSchema, null, 2)];
+
+  if (faqSchema) {
+    scripts.push(JSON.stringify(faqSchema, null, 2));
+  }
+
+  return scripts.map((s) => `<script type="application/ld+json">\n${s}\n</script>`).join('\n');
+}
+
+export function compileDraftToJson(draft: BlogArticleDraft): string {
+  return JSON.stringify(draft, null, 2);
 }
 
 export function getDefaultCoverImage(slug: string): string {
@@ -264,8 +330,6 @@ export function loadSavedBloggerSitePrefs(): SavedBloggerSitePrefs {
       blogId: typeof parsed.blogId === 'string' ? parsed.blogId : '',
       blogName: typeof parsed.blogName === 'string' ? parsed.blogName : undefined,
       blogUrl: typeof parsed.blogUrl === 'string' ? parsed.blogUrl : undefined,
-      accessToken: typeof parsed.accessToken === 'string' ? parsed.accessToken : undefined,
-      apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey : undefined,
     };
   } catch {
     return { blogId: '' };
@@ -284,8 +348,6 @@ export function saveBloggerSitePrefs(prefs: SavedBloggerSitePrefs): void {
         blogId: prefs.blogId.trim(),
         blogName: prefs.blogName?.trim() || undefined,
         blogUrl: prefs.blogUrl?.trim() || undefined,
-        accessToken: prefs.accessToken?.trim() || undefined,
-        apiKey: prefs.apiKey?.trim() || undefined,
       }),
     );
   } catch {
@@ -354,8 +416,19 @@ function persistDrafts(drafts: BlogArticleDraft[], activeId: string) {
   try {
     localStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(drafts.slice(0, 25)));
     localStorage.setItem(ACTIVE_DRAFT_ID_STORAGE_KEY, activeId);
-  } catch {
-    // Ignore storage quota errors in restricted frames
+  } catch (error: any) {
+    if (
+      error?.name === 'QuotaExceededError' ||
+      error?.code === 22 ||
+      error?.code === 1014 ||
+      error?.number === -2147024882
+    ) {
+      window.dispatchEvent(
+        new CustomEvent('novabuilder:storage-quota-exceeded', {
+          detail: { message: 'Local storage quota exceeded. Changes are kept in memory only.' },
+        }),
+      );
+    }
   }
 }
 
@@ -496,7 +569,15 @@ export function compileDraftToMarkdown(draft: BlogArticleDraft): string {
 
   for (const section of draft.sections) {
     if (section.heading.trim()) {
-      bodyLines.push(`## ${section.heading.trim()}`, '');
+      const headingLevel = section.level || 'h2';
+
+      const hashes =
+        headingLevel === 'h1' ? '#' : headingLevel === 'h3' ? '###' : headingLevel === 'h4' ? '####' : '##';
+      bodyLines.push(`${hashes} ${section.heading.trim()}`, '');
+    }
+
+    if (section.imageUrl && section.imageUrl.trim()) {
+      bodyLines.push(`![${section.imageCaption || section.heading}](${section.imageUrl.trim()})`, '');
     }
 
     if (section.body.trim()) {
@@ -546,17 +627,34 @@ function renderMarkdownParagraphsToHtml(body: string): string {
 
 export function compileDraftToHtml(draft: BlogArticleDraft): string {
   const coverUrl = sanitizeCoverImageUrl(draft.coverImage) || getDefaultCoverImage(draft.slug);
+  const rtl = isRtlLanguage(draft.language);
+  const jsonLd = compileDraftToJsonLd(draft);
 
   const sectionsHtml = draft.sections
-    .map(
-      (section: BlogSection) => `<section>
-  <h2>${escapeHtml(section.heading)}</h2>
+    .map((section: BlogSection) => {
+      const tag = section.level || 'h2';
+
+      const imageMarkup = section.imageUrl
+        ? `\n  <figure>\n    <img src="${escapeHtml(section.imageUrl)}" alt="${escapeHtml(section.heading)}" referrerpolicy="no-referrer" />${section.imageCaption ? `\n    <figcaption>${escapeHtml(section.imageCaption)}</figcaption>` : ''}\n  </figure>`
+        : '';
+
+      return `<section ${rtl ? 'dir="rtl"' : ''}>
+  <${tag}>${escapeHtml(section.heading)}</${tag}>${imageMarkup}
   ${renderMarkdownParagraphsToHtml(section.body)}
-</section>`,
-    )
+</section>`;
+    })
     .join('\n');
 
-  return `<article data-slug="${escapeHtml(draft.slug)}" lang="${escapeHtml(draft.language)}">
+  return `<!DOCTYPE html>
+<html lang="${escapeHtml(draft.language)}" ${rtl ? 'dir="rtl"' : ''}>
+<head>
+  <meta charset="UTF-8">
+  <title>${escapeHtml(draft.metaTitle || draft.title)}</title>
+  <meta name="description" content="${escapeHtml(draft.metaDescription || draft.excerpt)}">
+  ${jsonLd}
+</head>
+<body ${rtl ? 'dir="rtl"' : ''}>
+<article data-slug="${escapeHtml(draft.slug)}" lang="${escapeHtml(draft.language)}" ${rtl ? 'dir="rtl"' : ''}>
   <header>
     <p>${escapeHtml(draft.category)} · ${escapeHtml(draft.author)}</p>
     <h1>${escapeHtml(draft.title)}</h1>
@@ -565,5 +663,7 @@ export function compileDraftToHtml(draft: BlogArticleDraft): string {
   </header>
   ${sectionsHtml}
 </article>
+</body>
+</html>
 `;
 }

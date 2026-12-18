@@ -1,5 +1,6 @@
 import type { UIMessage } from 'ai';
 import {
+  compileDraftToMarkdown,
   computeArticleMetrics,
   getDefaultCoverImage,
   sanitizeCoverImageUrl,
@@ -38,13 +39,85 @@ export interface BlogSitePostRecord {
 
 export type WorkspaceBlogStatus = 'empty' | 'blog-project' | 'non-blog-project';
 
+export type WorkspaceBlogSchema = 'blogPostsTs' | 'postsTs' | 'blogJson' | 'contentMdx' | 'appMarker';
+
+export interface WorkspaceBlogTarget {
+  schema: WorkspaceBlogSchema;
+  targetPath: string;
+}
+
 const POSTS_DATA_RELATIVE_PATH = 'src/data/blogPosts.ts';
 const POSTS_START_MARKER = '/* NOVABUILDER_BLOG_POSTS_START */';
 const POSTS_END_MARKER = '/* NOVABUILDER_BLOG_POSTS_END */';
+const BLOG_ROUTE_MARKER = '/* NOVABUILDER_BLOG_ROUTE */';
+
+const POSTS_TS_CANDIDATES = ['src/data/posts.ts', 'data/posts.ts', 'src/lib/posts.ts'];
+const BLOG_JSON_CANDIDATES = ['blog.json', 'src/data/blog.json', 'public/blog.json', 'data/blog.json'];
 
 export function toWorkspaceFilePath(relativePath: string): string {
   const clean = relativePath.replace(/^\/+/, '');
   return `${WORK_DIR}/${clean}`;
+}
+
+export function extractBase64ImageAsset(
+  coverImage: string,
+  slug: string,
+): {
+  relativePath: string;
+  publicUrl: string;
+  bytes: Uint8Array;
+  base64: string;
+} | null {
+  const match = coverImage.trim().match(/^data:image\/(png|jpeg|jpg|webp|gif|avif);base64,([A-Za-z0-9+/=\s]+)$/i);
+
+  if (!match) {
+    return null;
+  }
+
+  const rawFormat = match[1].toLowerCase();
+  const ext = rawFormat === 'jpeg' ? 'jpg' : rawFormat;
+  const cleanBase64 = match[2].replace(/\s+/g, '');
+
+  if (typeof atob !== 'function') {
+    return null;
+  }
+
+  try {
+    const binaryString = atob(cleanBase64);
+    const bytes = new Uint8Array(binaryString.length);
+
+    for (let i = 0; i < binaryString.length; i++) {
+      bytes[i] = binaryString.charCodeAt(i);
+    }
+
+    const safeSlug = slugifyTitle(slug || 'cover');
+    const relativePath = `public/images/${safeSlug}.${ext}`;
+
+    return {
+      relativePath,
+      publicUrl: `/images/${safeSlug}.${ext}`,
+      bytes,
+      base64: cleanBase64,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function saveBinaryCoverIfBase64(coverImage: string, resolvedSlug: string): Promise<string | undefined> {
+  const asset = extractBase64ImageAsset(coverImage, resolvedSlug);
+
+  if (!asset) {
+    return undefined;
+  }
+
+  try {
+    await workbenchStore.createFile(toWorkspaceFilePath(asset.relativePath), asset.bytes);
+    return asset.publicUrl;
+  } catch {
+    // Fallback if binary filesystem write fails (e.g., WebContainer not booted in an isolated mock)
+    return undefined;
+  }
 }
 
 export function buildBlogPostRecord(draft: BlogArticleDraft): BlogSitePostRecord {
@@ -94,6 +167,18 @@ export function parseBlogPostsFromModule(content: string): BlogSitePostRecord[] 
     }
   }
 
+  // Fallback parser for custom `posts.ts` files containing a literal JSON array assignment
+  const arrayAssignMatch = content.match(/=\s*(\[[\s\S]*\])\s*;?\s*$/);
+
+  if (arrayAssignMatch?.[1]) {
+    try {
+      const parsed = JSON.parse(arrayAssignMatch[1]);
+      return Array.isArray(parsed) ? (parsed as BlogSitePostRecord[]) : [];
+    } catch {
+      return [];
+    }
+  }
+
   return [];
 }
 
@@ -128,25 +213,99 @@ ${POSTS_END_MARKER};
 `;
 }
 
+export function makeUniqueSlug(desiredSlug: string, usedSlugs: Set<string>): string {
+  const baseSlug = slugifyTitle(desiredSlug || 'untitled-article');
+
+  if (!usedSlugs.has(baseSlug)) {
+    return baseSlug;
+  }
+
+  let suffix = 2;
+
+  while (usedSlugs.has(`${baseSlug}-${suffix}`)) {
+    suffix += 1;
+  }
+
+  return `${baseSlug}-${suffix}`;
+}
+
 export function upsertPostIntoList(
   existingPosts: BlogSitePostRecord[],
   incoming: BlogSitePostRecord,
   previousSlug?: string,
-): { posts: BlogSitePostRecord[]; replaced: boolean } {
-  const matchSlugs = new Set([incoming.slug, ...(previousSlug ? [previousSlug] : [])].filter(Boolean));
-
+): { posts: BlogSitePostRecord[]; replaced: boolean; resolvedSlug: string } {
   const matchIndex = existingPosts.findIndex(
-    (post) => matchSlugs.has(post.slug) || (incoming.id && post.id === incoming.id),
+    (post) =>
+      (Boolean(incoming.id) && post.id === incoming.id) || (Boolean(previousSlug) && post.slug === previousSlug),
   );
+
+  const otherUsedSlugs = new Set(existingPosts.filter((_, index) => index !== matchIndex).map((post) => post.slug));
+
+  const resolvedSlug = makeUniqueSlug(incoming.slug || incoming.title, otherUsedSlugs);
+
+  const nextRecord: BlogSitePostRecord = {
+    ...incoming,
+    slug: resolvedSlug,
+  };
 
   if (matchIndex >= 0) {
     const updated = [...existingPosts];
-    updated[matchIndex] = incoming;
+    updated[matchIndex] = nextRecord;
 
-    return { posts: updated, replaced: true };
+    return { posts: updated, replaced: true, resolvedSlug };
   }
 
-  return { posts: [incoming, ...existingPosts], replaced: false };
+  return { posts: [nextRecord, ...existingPosts], replaced: false, resolvedSlug };
+}
+
+export function detectWorkspaceBlogTarget(files: FileMap): WorkspaceBlogTarget | null {
+  const blogDataPath = toWorkspaceFilePath(POSTS_DATA_RELATIVE_PATH);
+
+  if (files[blogDataPath]?.type === 'file') {
+    return { schema: 'blogPostsTs', targetPath: POSTS_DATA_RELATIVE_PATH };
+  }
+
+  for (const candidate of POSTS_TS_CANDIDATES) {
+    if (files[toWorkspaceFilePath(candidate)]?.type === 'file') {
+      return { schema: 'postsTs', targetPath: candidate };
+    }
+  }
+
+  for (const candidate of BLOG_JSON_CANDIDATES) {
+    if (files[toWorkspaceFilePath(candidate)]?.type === 'file') {
+      return { schema: 'blogJson', targetPath: candidate };
+    }
+  }
+
+  const mdxMatch = Object.entries(files).find(([filePath, value]) => {
+    if (value?.type !== 'file') {
+      return false;
+    }
+
+    const relative = filePath.startsWith(`${WORK_DIR}/`) ? filePath.slice(WORK_DIR.length + 1) : filePath;
+
+    return /^content\/[^/]+\.(mdx|md)$/i.test(relative);
+  });
+
+  if (mdxMatch) {
+    const relative = mdxMatch[0].startsWith(`${WORK_DIR}/`) ? mdxMatch[0].slice(WORK_DIR.length + 1) : mdxMatch[0];
+    return { schema: 'contentMdx', targetPath: relative };
+  }
+
+  const appFile = files[toWorkspaceFilePath('src/App.tsx')];
+
+  if (
+    appFile?.type === 'file' &&
+    (appFile.content.includes('THE MONOGRAPH') ||
+      appFile.content.includes('NOVABUILDER_BLOG') ||
+      appFile.content.includes(BLOG_ROUTE_MARKER) ||
+      appFile.content.includes('BlogCatalogView') ||
+      appFile.content.includes('Read in Feature View'))
+  ) {
+    return { schema: 'appMarker', targetPath: POSTS_DATA_RELATIVE_PATH };
+  }
+
+  return null;
 }
 
 export function inspectWorkspaceBlogStatus(files: FileMap): WorkspaceBlogStatus {
@@ -156,24 +315,174 @@ export function inspectWorkspaceBlogStatus(files: FileMap): WorkspaceBlogStatus 
     return 'empty';
   }
 
-  const blogDataFile = files[toWorkspaceFilePath(POSTS_DATA_RELATIVE_PATH)];
-
-  if (blogDataFile?.type === 'file') {
-    return 'blog-project';
-  }
-
-  const appFile = files[toWorkspaceFilePath('src/App.tsx')];
-
-  if (
-    appFile?.type === 'file' &&
-    (appFile.content.includes('THE MONOGRAPH') ||
-      appFile.content.includes('NOVABUILDER_BLOG') ||
-      appFile.content.includes('Read in Feature View'))
-  ) {
+  if (detectWorkspaceBlogTarget(files)) {
     return 'blog-project';
   }
 
   return 'non-blog-project';
+}
+
+export function injectBlogRouteIntoAppTsx(source: string): { content: string; injected: boolean } {
+  if (!source.trim()) {
+    return { content: source, injected: false };
+  }
+
+  if (
+    source.includes(BLOG_ROUTE_MARKER) ||
+    source.includes('BlogCatalogView') ||
+    source.includes("'/blog'") ||
+    source.includes('"/blog"')
+  ) {
+    return { content: source, injected: true };
+  }
+
+  let transformed = source;
+  let hasDefaultExport = false;
+  let hasNamedExport = false;
+
+  if (/export\s+default\s+function\s+App\s*\(\s*\)/.test(transformed)) {
+    transformed = transformed.replace(/export\s+default\s+function\s+App\s*\(\s*\)/, 'function _NovaOriginalApp()');
+    hasDefaultExport = true;
+  } else if (/export\s+function\s+App\s*\(\s*\)/.test(transformed)) {
+    transformed = transformed.replace(/export\s+function\s+App\s*\(\s*\)/, 'function _NovaOriginalApp()');
+    hasNamedExport = true;
+  } else if (/(?:^|\n)\s*function\s+App\s*\(\s*\)/.test(transformed)) {
+    transformed = transformed.replace(/((?:^|\n)\s*)function\s+App\s*\(\s*\)/, '$1function _NovaOriginalApp()');
+
+    if (/export\s+default\s+App\b/.test(transformed)) {
+      hasDefaultExport = true;
+      transformed = transformed.replace(/export\s+default\s+App\b;?/g, '');
+    }
+
+    if (/export\s*\{[^}]*\bApp\b[^}]*\}/.test(transformed)) {
+      hasNamedExport = true;
+    }
+  } else if (/(?:^|\n)\s*(?:export\s+)?const\s+App\s*=\s*\(\s*\)\s*=>/.test(transformed)) {
+    if (/(?:^|\n)\s*export\s+const\s+App\b/.test(transformed)) {
+      hasNamedExport = true;
+      transformed = transformed.replace(/((?:^|\n)\s*)export\s+const\s+App\b/, '$1const _NovaOriginalApp');
+    } else {
+      transformed = transformed.replace(/((?:^|\n)\s*)const\s+App\b/, '$1const _NovaOriginalApp');
+    }
+
+    if (/export\s+default\s+App\b/.test(transformed)) {
+      hasDefaultExport = true;
+      transformed = transformed.replace(/export\s+default\s+App\b;?/g, '');
+    }
+  } else {
+    // Unrecognized custom App structure (class component, props signature, re-export, etc.)
+    return { content: source, injected: false };
+  }
+
+  if (!hasDefaultExport && !hasNamedExport) {
+    hasDefaultExport = true;
+  }
+
+  const importBlock = `import { useEffect as _useBlogEffect, useState as _useBlogState } from 'react';
+import { BlogCatalogView as _BlogCatalogView } from './components/BlogCatalogView';
+`;
+
+  const directiveMatch = transformed.match(/^\s*(['"]use client['"];?\r?\n)/);
+
+  if (directiveMatch) {
+    transformed = `${directiveMatch[1]}${importBlock}${transformed.slice(directiveMatch[0].length)}`;
+  } else {
+    transformed = `${importBlock}${transformed}`;
+  }
+
+  const exportLines = [hasNamedExport ? 'export { App };' : '', hasDefaultExport ? 'export default App;' : '']
+    .filter(Boolean)
+    .join('\n');
+
+  const routeWrapper = `
+${BLOG_ROUTE_MARKER}
+function App() {
+  const [isBlogRoute, setIsBlogRoute] = _useBlogState(
+    () => typeof window !== 'undefined' && window.location.pathname.startsWith('/blog'),
+  );
+
+  _useBlogEffect(() => {
+    if (typeof window === 'undefined') {
+      return undefined;
+    }
+
+    const syncRoute = () => setIsBlogRoute(window.location.pathname.startsWith('/blog'));
+    window.addEventListener('popstate', syncRoute);
+
+    return () => window.removeEventListener('popstate', syncRoute);
+  }, []);
+
+  const navigateTo = (path: string) => {
+    if (typeof window !== 'undefined') {
+      window.history.pushState({}, '', path);
+      setIsBlogRoute(path.startsWith('/blog'));
+    }
+  };
+
+  if (isBlogRoute) {
+    return (
+      <div>
+        <div style={{ position: 'fixed', bottom: 16, right: 16, zIndex: 9999 }}>
+          <button
+            type="button"
+            onClick={() => navigateTo('/')}
+            style={{
+              padding: '8px 14px',
+              borderRadius: 10,
+              border: '1px solid rgba(255,255,255,0.2)',
+              background: '#130f28',
+              color: '#e2e8f0',
+              fontSize: 12,
+              fontWeight: 600,
+              cursor: 'pointer',
+            }}
+          >
+            Back to App
+          </button>
+        </div>
+        <_BlogCatalogView />
+      </div>
+    );
+  }
+
+  return (
+    <>
+      <_NovaOriginalApp />
+      <nav aria-label="Blog navigation" style={{ position: 'fixed', bottom: 16, right: 16, zIndex: 9999 }}>
+        <a
+          href="/blog"
+          onClick={(e) => {
+            e.preventDefault();
+            navigateTo('/blog');
+          }}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 6,
+            padding: '8px 14px',
+            borderRadius: 10,
+            border: '1px solid rgba(167,139,250,0.4)',
+            background: '#1e1740',
+            color: '#f5f3ff',
+            fontSize: 12,
+            fontWeight: 600,
+            textDecoration: 'none',
+            boxShadow: '0 8px 24px rgba(0,0,0,0.35)',
+          }}
+        >
+          Blog
+        </a>
+      </nav>
+    </>
+  );
+}
+${exportLines}
+`;
+
+  return {
+    content: `${transformed.trimEnd()}\n${routeWrapper}`,
+    injected: true,
+  };
 }
 
 export function buildDefaultEditorialSeedPosts(): BlogSitePostRecord[] {
@@ -534,9 +843,55 @@ export default function App() {
 `;
 }
 
+export function buildBlogPostsJsonLd(posts: BlogSitePostRecord[]): string {
+  if (!posts || posts.length === 0) {
+    return '';
+  }
+
+  const lead = posts[0];
+
+  const schemas: any[] = [
+    {
+      '@context': 'https://schema.org',
+      '@type': 'Article',
+      headline: lead.title,
+      description: lead.excerpt || lead.title,
+      image: lead.coverImage,
+      author: {
+        '@type': 'Person',
+        name: lead.author || 'NovaBuilder Editorial',
+      },
+      datePublished: lead.publishedAt || new Date().toISOString(),
+      dateModified: lead.publishedAt || new Date().toISOString(),
+    },
+  ];
+
+  const faqSections = (lead.sections || []).filter(
+    (s) => s.heading.toLowerCase().includes('faq') || s.heading.toLowerCase().includes('question'),
+  );
+
+  if (faqSections.length > 0) {
+    schemas.push({
+      '@context': 'https://schema.org',
+      '@type': 'FAQPage',
+      mainEntity: faqSections.map((s) => ({
+        '@type': 'Question',
+        name: s.heading,
+        acceptedAnswer: {
+          '@type': 'Answer',
+          text: s.body,
+        },
+      })),
+    });
+  }
+
+  return `<script type="application/ld+json">\n${JSON.stringify(schemas, null, 2)}\n    </script>`;
+}
+
 export function buildStandaloneBlogHtml(posts: BlogSitePostRecord[], siteTitle = 'NovaBuilder Blog'): string {
   const safeTitle = siteTitle.replace(/[<>&"]/g, '');
   const escapedData = JSON.stringify(posts).replace(/<\/script/gi, '<\\/script');
+  const jsonLd = buildBlogPostsJsonLd(posts);
 
   return `<!doctype html>
 <html lang="en">
@@ -544,6 +899,7 @@ export function buildStandaloneBlogHtml(posts: BlogSitePostRecord[], siteTitle =
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>${safeTitle}</title>
+    ${jsonLd}
     <style>
       body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #09090f; color: #f8fafc; line-height: 1.6; }
       .wrap { max-width: 960px; margin: 0 auto; padding: 36px 20px 64px; }
@@ -632,6 +988,8 @@ export default defineConfig({
     'Editorial blog powered by NovaBuilder'
   ).replace(/[<>&"]/g, '');
 
+  const siteJsonLd = buildBlogPostsJsonLd(posts);
+
   const indexHtml = `<!doctype html>
 <html lang="en">
   <head>
@@ -639,6 +997,7 @@ export default defineConfig({
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>${htmlTitle}</title>
     <meta name="description" content="${htmlDescription}" />
+    ${siteJsonLd}
   </head>
   <body>
     <div id="root"></div>
@@ -695,50 +1054,161 @@ export async function insertDraftIntoActiveBlogProject(draft: BlogArticleDraft):
   updatedExisting: boolean;
 }> {
   const files = workbenchStore.files.get();
-  const dataPath = toWorkspaceFilePath(POSTS_DATA_RELATIVE_PATH);
-  const existingDataFile = files[dataPath];
-
+  const detected = detectWorkspaceBlogTarget(files);
   const incomingPost = buildBlogPostRecord(draft);
   const previousSlug = draft.publishedToProject?.slug;
 
-  let existingPosts: BlogSitePostRecord[] = [];
+  if (detected?.schema === 'contentMdx') {
+    const contentFiles = Object.entries(files).filter(([filePath, val]) => {
+      if (val?.type !== 'file') {
+        return false;
+      }
 
-  const hasBlogDataModule = existingDataFile?.type === 'file';
+      const rel = filePath.startsWith(`${WORK_DIR}/`) ? filePath.slice(WORK_DIR.length + 1) : filePath;
 
-  if (hasBlogDataModule) {
-    existingPosts = parseBlogPostsFromModule(existingDataFile.content);
-  } else {
-    existingPosts = buildDefaultEditorialSeedPosts();
+      return /^content\/[^/]+\.(mdx|md)$/i.test(rel);
+    });
+
+    const otherUsedSlugs = new Set<string>();
+
+    let matchedPrevRel: string | undefined;
+
+    for (const [filePath] of contentFiles) {
+      const rel = filePath.startsWith(`${WORK_DIR}/`) ? filePath.slice(WORK_DIR.length + 1) : filePath;
+      const fileSlug = rel.replace(/^content\//i, '').replace(/\.(mdx|md)$/i, '');
+
+      if (previousSlug && fileSlug === previousSlug) {
+        matchedPrevRel = rel;
+      } else {
+        otherUsedSlugs.add(fileSlug);
+      }
+    }
+
+    const resolvedSlug = makeUniqueSlug(incomingPost.slug, otherUsedSlugs);
+    const savedCoverUrl = await saveBinaryCoverIfBase64(draft.coverImage, resolvedSlug);
+
+    const mdxDraft: BlogArticleDraft = {
+      ...draft,
+      slug: resolvedSlug,
+      coverImage: savedCoverUrl || draft.coverImage,
+    };
+
+    const mdxRelativePath = `content/${resolvedSlug}.mdx`;
+    const mdxFullPath = toWorkspaceFilePath(mdxRelativePath);
+
+    await workbenchStore.saveFileContent(mdxFullPath, compileDraftToMarkdown(mdxDraft));
+    workbenchStore.showWorkbench.set(true);
+    workbenchStore.setSelectedFile(mdxFullPath);
+
+    return {
+      slug: resolvedSlug,
+      targetPath: mdxRelativePath,
+      updatedExisting: Boolean(matchedPrevRel),
+    };
   }
 
-  const { posts, replaced } = upsertPostIntoList(existingPosts, incomingPost, previousSlug);
+  if (detected?.schema === 'blogJson') {
+    const jsonPath = toWorkspaceFilePath(detected.targetPath);
+    const existingJsonFile = files[jsonPath];
 
-  await workbenchStore.saveFileContent(dataPath, renderBlogPostsModule(posts));
+    let existingPosts: BlogSitePostRecord[] = [];
+    let wrappedKey: string | null = null;
+    let baseObject: Record<string, unknown> | null = null;
+
+    if (existingJsonFile?.type === 'file') {
+      try {
+        const parsed = JSON.parse(existingJsonFile.content);
+
+        if (Array.isArray(parsed)) {
+          existingPosts = parsed as BlogSitePostRecord[];
+        } else if (parsed && typeof parsed === 'object' && Array.isArray((parsed as { posts?: unknown }).posts)) {
+          existingPosts = (parsed as { posts: BlogSitePostRecord[] }).posts;
+          wrappedKey = 'posts';
+          baseObject = parsed as Record<string, unknown>;
+        }
+      } catch {
+        existingPosts = [];
+      }
+    }
+
+    const { posts, replaced, resolvedSlug } = upsertPostIntoList(existingPosts, incomingPost, previousSlug);
+    const savedCoverUrl = await saveBinaryCoverIfBase64(draft.coverImage, resolvedSlug);
+
+    const finalPosts = savedCoverUrl
+      ? posts.map((p) => (p.slug === resolvedSlug ? { ...p, coverImage: savedCoverUrl } : p))
+      : posts;
+
+    const nextJsonContent =
+      wrappedKey && baseObject
+        ? JSON.stringify({ ...baseObject, [wrappedKey]: finalPosts }, null, 2)
+        : JSON.stringify(finalPosts, null, 2);
+
+    await workbenchStore.saveFileContent(jsonPath, nextJsonContent);
+    await workbenchStore.saveFileContent(
+      toWorkspaceFilePath('public/blog.html'),
+      buildStandaloneBlogHtml(finalPosts, 'THE MONOGRAPH'),
+    );
+
+    workbenchStore.showWorkbench.set(true);
+    workbenchStore.setSelectedFile(jsonPath);
+
+    return {
+      slug: resolvedSlug,
+      targetPath: detected.targetPath,
+      updatedExisting: replaced,
+    };
+  }
+
+  const targetRelativePath = detected?.schema === 'postsTs' ? detected.targetPath : POSTS_DATA_RELATIVE_PATH;
+  const dataPath = toWorkspaceFilePath(targetRelativePath);
+  const existingDataFile = files[dataPath];
+
+  const existingPosts =
+    existingDataFile?.type === 'file'
+      ? parseBlogPostsFromModule(existingDataFile.content)
+      : buildDefaultEditorialSeedPosts();
+
+  const { posts, replaced, resolvedSlug } = upsertPostIntoList(existingPosts, incomingPost, previousSlug);
+  const savedCoverUrl = await saveBinaryCoverIfBase64(draft.coverImage, resolvedSlug);
+
+  const finalPosts = savedCoverUrl
+    ? posts.map((p) => (p.slug === resolvedSlug ? { ...p, coverImage: savedCoverUrl } : p))
+    : posts;
+
+  await workbenchStore.saveFileContent(dataPath, renderBlogPostsModule(finalPosts));
 
   // If upgrading an inline editorial-magazine starter project or missing BlogCatalogView, wire it cleanly.
   const catalogPath = toWorkspaceFilePath('src/components/BlogCatalogView.tsx');
   const appPath = toWorkspaceFilePath('src/App.tsx');
   const appFile = files[appPath];
 
-  if (!files[catalogPath]) {
+  if (!files[catalogPath] && targetRelativePath === POSTS_DATA_RELATIVE_PATH) {
     await workbenchStore.saveFileContent(catalogPath, buildBlogCatalogComponent());
   }
 
-  if (appFile?.type === 'file' && !appFile.content.includes('BlogCatalogView')) {
-    await workbenchStore.saveFileContent(appPath, buildBlogAppTsx('THE MONOGRAPH'));
+  if (
+    appFile?.type === 'file' &&
+    !appFile.content.includes('BlogCatalogView') &&
+    targetRelativePath === POSTS_DATA_RELATIVE_PATH
+  ) {
+    const appInjected = injectBlogRouteIntoAppTsx(appFile.content);
+
+    if (appInjected.injected && appInjected.content !== appFile.content) {
+      await workbenchStore.saveFileContent(appPath, appInjected.content);
+    }
   }
 
   await workbenchStore.saveFileContent(
     toWorkspaceFilePath('public/blog.html'),
-    buildStandaloneBlogHtml(posts, 'THE MONOGRAPH'),
+    buildStandaloneBlogHtml(finalPosts, 'THE MONOGRAPH'),
   );
 
   workbenchStore.showWorkbench.set(true);
   workbenchStore.setSelectedFile(dataPath);
 
   return {
-    slug: incomingPost.slug,
-    targetPath: POSTS_DATA_RELATIVE_PATH,
+    slug: resolvedSlug,
+    targetPath: targetRelativePath,
     updatedExisting: replaced,
   };
 }
@@ -753,23 +1223,46 @@ export async function scaffoldBlogRouteInActiveProject(draft: BlogArticleDraft):
   const existingDataFile = files[dataPath];
   const incomingPost = buildBlogPostRecord(draft);
   const existingPosts = existingDataFile?.type === 'file' ? parseBlogPostsFromModule(existingDataFile.content) : [];
-  const { posts, replaced } = upsertPostIntoList(existingPosts, incomingPost, draft.publishedToProject?.slug);
 
-  await workbenchStore.saveFileContent(dataPath, renderBlogPostsModule(posts));
+  const { posts, replaced, resolvedSlug } = upsertPostIntoList(
+    existingPosts,
+    incomingPost,
+    draft.publishedToProject?.slug,
+  );
+
+  const savedCoverUrl = await saveBinaryCoverIfBase64(draft.coverImage, resolvedSlug);
+
+  const finalPosts = savedCoverUrl
+    ? posts.map((p) => (p.slug === resolvedSlug ? { ...p, coverImage: savedCoverUrl } : p))
+    : posts;
+
+  await workbenchStore.saveFileContent(dataPath, renderBlogPostsModule(finalPosts));
   await workbenchStore.saveFileContent(
     toWorkspaceFilePath('src/components/BlogCatalogView.tsx'),
     buildBlogCatalogComponent(),
   );
+
+  const appPath = toWorkspaceFilePath('src/App.tsx');
+  const appFile = files[appPath];
+
+  if (appFile?.type === 'file') {
+    const routeResult = injectBlogRouteIntoAppTsx(appFile.content);
+
+    if (routeResult.injected && routeResult.content !== appFile.content) {
+      await workbenchStore.saveFileContent(appPath, routeResult.content);
+    }
+  }
+
   await workbenchStore.saveFileContent(
     toWorkspaceFilePath('public/blog.html'),
-    buildStandaloneBlogHtml(posts, `${draft.category || 'Editorial'} Blog`),
+    buildStandaloneBlogHtml(finalPosts, `${draft.category || 'Editorial'} Blog`),
   );
 
   workbenchStore.showWorkbench.set(true);
   workbenchStore.setSelectedFile(dataPath);
 
   return {
-    slug: incomingPost.slug,
+    slug: resolvedSlug,
     targetPath: 'public/blog.html',
     updatedExisting: replaced,
   };
@@ -791,6 +1284,12 @@ export async function launchNewBlogSiteWithDraft(
   }
 
   const incomingPost = buildBlogPostRecord(draft);
+  const binaryCover = extractBase64ImageAsset(draft.coverImage, incomingPost.slug);
+
+  if (binaryCover) {
+    incomingPost.coverImage = binaryCover.publicUrl;
+  }
+
   const posts = [incomingPost, ...buildDefaultEditorialSeedPosts().filter((p) => p.slug !== incomingPost.slug)];
   const siteTitle = draft.category ? `The Monograph · ${draft.category}` : 'The Monograph — Editorial Blog';
   const projectFiles = buildEditorialBlogSiteFiles(posts, siteTitle);
@@ -844,6 +1343,18 @@ ${file.content}
     }
 
     snapshotFiles[filePath] = { type: 'file', content: file.content, isBinary: false };
+  }
+
+  if (binaryCover) {
+    const coverPath = `${WORK_DIR}/${binaryCover.relativePath}`;
+    const pathParts = coverPath.split('/');
+
+    for (let index = 2; index < pathParts.length - 1; index++) {
+      const folderPath = pathParts.slice(0, index + 1).join('/');
+      snapshotFiles[folderPath] = { type: 'folder' };
+    }
+
+    snapshotFiles[coverPath] = { type: 'file', content: binaryCover.base64, isBinary: true };
   }
 
   await setSnapshot(database, chat.id, {

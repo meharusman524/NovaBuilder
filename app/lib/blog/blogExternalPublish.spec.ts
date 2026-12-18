@@ -392,4 +392,98 @@ describe('WordPress & Blogger external publishing and exports', () => {
       vi.stubGlobal('fetch', originalFetch);
     }
   });
+
+  it('extracts Blog ID from Blogger dashboard URL, recovers from deleted postId 404, and explains missing Blog ID 404s', async () => {
+    const originalFetch = globalThis.fetch;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = String(input);
+
+      if (
+        urlStr === 'https://www.googleapis.com/blogger/v3/blogs/1234567890/posts/deleted-post-99' &&
+        init?.method === 'PUT'
+      ) {
+        return {
+          ok: false,
+          status: 404,
+          json: async () => ({ error: { message: 'Requested entity was not found.' } }),
+        } as Response;
+      }
+
+      if (urlStr === 'https://www.googleapis.com/blogger/v3/blogs/1234567890') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ id: '1234567890', name: 'My Blog' }),
+        } as Response;
+      }
+
+      if (
+        urlStr === 'https://www.googleapis.com/blogger/v3/blogs/1234567890/posts/?isDraft=true' &&
+        init?.method === 'POST'
+      ) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 'new-post-100',
+            url: 'https://myblog.blogspot.com/2026/12/new-post.html',
+            status: 'DRAFT',
+            title: 'Recovered Post',
+          }),
+        } as Response;
+      }
+
+      return {
+        ok: false,
+        status: 404,
+        json: async () => ({ error: { message: 'Requested entity was not found.' } }),
+      } as Response;
+    });
+
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const recoverReq = new Request('http://localhost:3000/api/blog/publish-blogger', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          blogId: 'https://www.blogger.com/blog/posts/1234567890',
+          postId: 'deleted-post-99',
+          accessToken: 'ya29.validtoken',
+          isDraft: true,
+          title: 'Recovered Post',
+          contentHtml: '<p>Recovered</p>',
+        }),
+      });
+
+      const recoverRes = await bloggerAction({ request: recoverReq } as never);
+      expect(recoverRes.status).toBe(200);
+
+      const recoverJson = (await recoverRes.json()) as { id: string; updatedExisting: boolean };
+      expect(recoverJson.id).toBe('new-post-100');
+      expect(recoverJson.updatedExisting).toBe(false);
+
+      const missingBlogReq = new Request('http://localhost:3000/api/blog/publish-blogger', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          blogId: '999999999999',
+          accessToken: 'ya29.validtoken',
+          isDraft: true,
+          title: 'Missing Blog Post',
+          contentHtml: '<p>Body</p>',
+        }),
+      });
+
+      const missingRes = await bloggerAction({ request: missingBlogReq } as never);
+      expect(missingRes.status).toBe(404);
+
+      const missingJson = (await missingRes.json()) as { error: string };
+      expect(missingJson.error).toContain('999999999999');
+      expect(missingJson.error).not.toBe('Requested entity was not found.');
+    } finally {
+      vi.stubGlobal('fetch', originalFetch);
+    }
+  });
 });

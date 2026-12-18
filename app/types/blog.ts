@@ -12,7 +12,11 @@ export interface BlogSection {
   id: string;
   heading: string;
   body: string;
+  level?: 'h1' | 'h2' | 'h3' | 'h4';
+  imageUrl?: string;
+  imageCaption?: string;
   kind?: BlogSectionKind;
+  generationError?: string;
 }
 
 export interface BlogPublishedInfo {
@@ -72,4 +76,29 @@ export interface BlogArticleMetrics {
   metaTitleLength: number;
   metaDescriptionLength: number;
   keywordMatches: number;
+}
+
+export type BlogAnalyticsRange = '7d' | '30d' | '90d' | 'all';
+
+export interface BlogDailyViewPoint {
+  date: string; // YYYY-MM-DD
+  views: number;
+  avgReadSeconds: number;
+}
+
+export interface BlogKeywordRanking {
+  keyword: string;
+  position: number | null;
+  previousPosition: number | null;
+  targetUrl?: string;
+  lastChecked: string; // YYYY-MM-DD
+}
+
+export interface BlogArticleAnalyticsRecord {
+  articleId: string;
+  totalViews: number;
+  avgReadSeconds: number;
+  dailyHistory: BlogDailyViewPoint[];
+  keywordRankings: BlogKeywordRanking[];
+  updatedAt: string;
 }

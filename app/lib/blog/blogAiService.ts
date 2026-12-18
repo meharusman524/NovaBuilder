@@ -15,14 +15,44 @@ export interface ActiveLlmConfig {
   providerSettings: Record<string, IProviderSetting>;
 }
 
+export interface BlogGenerationProgress {
+  stage: 'outline' | 'section';
+  current?: number;
+  total?: number;
+  message: string;
+}
+
 export interface LlmOverrideOptions {
   providerName?: string;
   modelName?: string;
   signal?: AbortSignal;
+  onProgress?: (progress: BlogGenerationProgress) => void;
+  onOutlineReady?: (draftSnapshot: Partial<BlogArticleDraft>) => void;
+  onSectionGenerated?: (sectionIndex: number, draftSnapshot: Partial<BlogArticleDraft>) => void;
 }
 
 const LOCAL_OR_KEYLESS_PROVIDERS = new Set(['Ollama', 'LMStudio']);
 const envKeyCache = new Map<string, boolean>();
+
+function isAbortError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) {
+    return true;
+  }
+
+  if (error instanceof DOMException && error.name === 'AbortError') {
+    return true;
+  }
+
+  return error instanceof Error && error.name === 'AbortError';
+}
+
+function throwIfAborted(signal?: AbortSignal) {
+  if (signal?.aborted) {
+    const abortErr = new Error('Generation cancelled by user.');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
+}
 
 export function resolveActiveLlmConfig(override?: LlmOverrideOptions): ActiveLlmConfig {
   const allProviders = providersStore.get();
@@ -118,7 +148,11 @@ export async function isProviderCredentialReady(
     envKeyCache.set(providerName, isSet);
 
     return isSet;
-  } catch {
+  } catch (error) {
+    if (isAbortError(error, signal)) {
+      throw error;
+    }
+
     return false;
   }
 }
@@ -193,7 +227,7 @@ function extractBalancedJson(source: string): string | null {
 export function parseAiJsonResponse<T>(rawText: string): T {
   let cleaned = cleanModelTokens(rawText || '').trim();
 
-  // Remove <think>...</think> blocks emitted by reasoning models (DeepSeek, Qwen, etc.)
+  // Remove any remaining <think>...</think> blocks defensively
   cleaned = cleaned.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
 
   if (cleaned.toLowerCase().startsWith('<think>')) {
@@ -239,6 +273,8 @@ async function requestBlogLlmJson<T>(
   userPrompt: string,
   options?: LlmOverrideOptions,
 ): Promise<T> {
+  throwIfAborted(options?.signal);
+
   const config = resolveActiveLlmConfig(options);
   const ready = await isProviderCredentialReady(config.providerName, config, options?.signal);
 
@@ -247,6 +283,8 @@ async function requestBlogLlmJson<T>(
       `No API key or active local endpoint is configured for ${config.providerName}. Add a key in Models & Providers or create a structured starter offline.`,
     );
   }
+
+  throwIfAborted(options?.signal);
 
   const response = await fetch('/api/llmcall', {
     method: 'POST',
@@ -331,6 +369,10 @@ interface GeneratedArticlePayload {
   }>;
 }
 
+function sanitizeModelField(value: string | undefined): string {
+  return cleanModelTokens(value || '').trim();
+}
+
 function normalizeSections(rawSections: GeneratedArticlePayload['sections'], fallbackTopic: string): BlogSection[] {
   if (!Array.isArray(rawSections) || rawSections.length === 0) {
     return [
@@ -347,8 +389,8 @@ function normalizeSections(rawSections: GeneratedArticlePayload['sections'], fal
     .filter((item) => item && (item.heading?.trim() || item.body?.trim()))
     .map((item, idx) => ({
       id: createId('sec'),
-      heading: item.heading?.trim() || `Section ${idx + 1}`,
-      body: item.body?.trim() || '',
+      heading: sanitizeModelField(item.heading) || `Section ${idx + 1}`,
+      body: sanitizeModelField(item.body),
       kind: item.kind || 'standard',
     }));
 }
@@ -388,24 +430,135 @@ JSON schema:
 }`;
 
   const data = await requestBlogLlmJson<GeneratedArticlePayload>(systemPrompt, userPrompt, options);
-  const title = data.title?.trim() || brief.topic.trim() || 'Untitled Blog Article';
-  const slug = slugifyTitle(data.slug || title);
+  const title = sanitizeModelField(data.title) || brief.topic.trim() || 'Untitled Blog Article';
+  const slug = slugifyTitle(sanitizeModelField(data.slug) || title);
 
   return {
     title,
     titleSuggestions: Array.isArray(data.titleSuggestions)
-      ? data.titleSuggestions.map((t) => String(t).trim()).filter(Boolean)
+      ? data.titleSuggestions.map((t) => sanitizeModelField(String(t))).filter(Boolean)
       : [],
     slug,
-    metaTitle: (data.metaTitle?.trim() || title).slice(0, 60),
-    metaDescription: (data.metaDescription?.trim() || data.excerpt?.trim() || '').slice(0, 165),
-    excerpt: data.excerpt?.trim() || '',
+    metaTitle: (sanitizeModelField(data.metaTitle) || title).slice(0, 60),
+    metaDescription: (sanitizeModelField(data.metaDescription) || sanitizeModelField(data.excerpt)).slice(0, 165),
+    excerpt: sanitizeModelField(data.excerpt),
     coverImage: getDefaultCoverImage(slug),
     keywords:
       Array.isArray(data.keywords) && data.keywords.length > 0
-        ? data.keywords.map((k) => String(k).trim()).filter(Boolean)
+        ? data.keywords.map((k) => sanitizeModelField(String(k))).filter(Boolean)
         : brief.keywords,
     sections: normalizeSections(data.sections, brief.topic),
+  };
+}
+
+async function generateSeoMetadataForExistingOutline(
+  brief: BlogArticleBrief,
+  existingSections: BlogSection[],
+  options?: LlmOverrideOptions,
+): Promise<Partial<BlogArticleDraft>> {
+  const systemPrompt = `You are a senior SEO editor.
+Return ONLY valid JSON with no markdown commentary outside the JSON object.
+Write title, titleSuggestions, metaTitle, metaDescription, and excerpt strictly in ${brief.language}.`;
+
+  const headingsList = existingSections.map((s, idx) => `${idx + 1}. ${s.heading}`).join('\n');
+
+  const userPrompt = `Create SEO title and metadata for an article covering these headings:
+${headingsList}
+
+Brief:
+- Topic: ${brief.topic}
+- Language: ${brief.language}
+- Target Audience: ${brief.audience}
+- Tone: ${brief.tone}
+- Category: ${brief.category}
+- Focus Keywords: ${brief.keywords.length > 0 ? brief.keywords.join(', ') : 'Infer 5-7 relevant SEO keywords'}
+
+Return exact JSON:
+{
+  "title": "Main compelling H1 title",
+  "titleSuggestions": ["Alt title 1", "Alt title 2", "Alt title 3"],
+  "slug": "url-friendly-english-slug",
+  "metaTitle": "SEO title <= 60 chars",
+  "metaDescription": "135-160 character SEO description",
+  "excerpt": "2-sentence article excerpt",
+  "keywords": ["kw1", "kw2", "kw3", "kw4", "kw5"]
+}`;
+
+  const data = await requestBlogLlmJson<GeneratedArticlePayload>(systemPrompt, userPrompt, options);
+  const title = sanitizeModelField(data.title) || brief.topic.trim() || 'Untitled Blog Article';
+  const slug = slugifyTitle(sanitizeModelField(data.slug) || title);
+
+  return {
+    title,
+    titleSuggestions: Array.isArray(data.titleSuggestions)
+      ? data.titleSuggestions.map((t) => sanitizeModelField(String(t))).filter(Boolean)
+      : [],
+    slug,
+    metaTitle: (sanitizeModelField(data.metaTitle) || title).slice(0, 60),
+    metaDescription: (sanitizeModelField(data.metaDescription) || sanitizeModelField(data.excerpt)).slice(0, 165),
+    excerpt: sanitizeModelField(data.excerpt),
+    coverImage: getDefaultCoverImage(slug),
+    keywords:
+      Array.isArray(data.keywords) && data.keywords.length > 0
+        ? data.keywords.map((k) => sanitizeModelField(String(k))).filter(Boolean)
+        : brief.keywords,
+  };
+}
+
+export async function generateSingleBlogSection(
+  brief: BlogArticleBrief,
+  context: {
+    articleTitle: string;
+    keywords: string[];
+    sections: BlogSection[];
+    sectionIndex: number;
+  },
+  options?: LlmOverrideOptions,
+): Promise<{ heading: string; body: string }> {
+  const guidance = getWordTargetGuidance(brief.targetLength);
+  const targetSection = context.sections[context.sectionIndex];
+
+  if (!targetSection) {
+    throw new Error(`Missing target section at index ${context.sectionIndex}.`);
+  }
+
+  const outlineList = context.sections.map((s, idx) => `${idx + 1}. ${s.heading}`).join('\n');
+  const priorSection = context.sectionIndex > 0 ? context.sections[context.sectionIndex - 1] : undefined;
+
+  const priorContext = priorSection?.body
+    ? `\nPrevious section ("${priorSection.heading}") ended with:\n${priorSection.body.slice(-280)}`
+    : '';
+
+  const outlineNotes = targetSection.body.trim() ? `\nSection outline focus: ${targetSection.body.trim()}` : '';
+
+  const systemPrompt = `You are an accomplished editorial writer and SEO strategist.
+Return ONLY valid JSON: { "heading": "...", "body": "..." }.
+Write strictly in ${brief.language} using a ${brief.tone} tone for ${brief.audience}.
+Inside "body", use clean Markdown (paragraphs separated by blank lines, bullet lists with "- ", optional "### " subheadings) and do NOT repeat the H2 heading inside "body".`;
+
+  const userPrompt = `Write ONLY section ${context.sectionIndex + 1} of ${context.sections.length} for the article "${context.articleTitle}".
+- Topic: ${brief.topic}
+- Section H2 Heading: ${targetSection.heading}
+- Target Section Length: ${guidance.wordsPerSection}
+- Focus Keywords: ${(context.keywords.length > 0 ? context.keywords : brief.keywords).join(', ') || brief.topic}
+- Full Outline:\n${outlineList}${outlineNotes}${priorContext}
+
+Return exact JSON:
+{
+  "heading": ${JSON.stringify(targetSection.heading)},
+  "body": "Well-structured Markdown paragraphs and practical detail for this section only..."
+}`;
+
+  const result = await requestBlogLlmJson<{ heading?: string; body?: string }>(systemPrompt, userPrompt, options);
+  const body = sanitizeModelField(result.body);
+
+  if (!body) {
+    throw new Error(`Model returned an empty body for section "${targetSection.heading}".`);
+  }
+
+  return {
+    heading: sanitizeModelField(result.heading) || targetSection.heading,
+    body,
   };
 }
 
@@ -414,63 +567,105 @@ export async function generateFullBlogArticle(
   existingSections?: BlogSection[],
   options?: LlmOverrideOptions,
 ): Promise<Partial<BlogArticleDraft>> {
-  const guidance = getWordTargetGuidance(brief.targetLength);
+  throwIfAborted(options?.signal);
 
-  const outlineHint =
-    existingSections && existingSections.length > 0
-      ? `\nUse and expand these existing section headings in order:\n${existingSections
-          .map((s, idx) => `${idx + 1}. ${s.heading}`)
-          .join('\n')}`
-      : `\nCreate ${guidance.sectionCount} well-paced H2 sections covering introduction, actionable depth, real examples, and conclusion.`;
+  options?.onProgress?.({
+    stage: 'outline',
+    message:
+      existingSections && existingSections.length > 0
+        ? 'Generating SEO metadata for your outline...'
+        : 'Generating article outline & SEO metadata...',
+  });
 
-  const systemPrompt = `You are an accomplished editorial writer and SEO strategist.
-Return ONLY valid JSON with no extra prose before or after the JSON object.
-Write the entire article (title, suggestions, metaTitle, metaDescription, excerpt, headings, and full section bodies) naturally and idiomatically in ${brief.language}.
-Use clean Markdown inside section bodies (paragraphs separated by blank lines, bullet lists with "- ", optional "### " subheadings) — do NOT repeat the H2 heading inside the body.`;
+  let metadata: Partial<BlogArticleDraft>;
+  let workingSections: BlogSection[];
 
-  const userPrompt = `Write a complete publication-ready blog article with SEO metadata:
-- Topic: ${brief.topic}
-- Output Language: ${brief.language}
-- Target Audience: ${brief.audience}
-- Tone: ${brief.tone}
-- Category: ${brief.category}
-- Author: ${brief.author}
-- Target Length: ${guidance.label} (each section roughly ${guidance.wordsPerSection})
-- Focus Keywords: ${brief.keywords.length > 0 ? brief.keywords.join(', ') : 'Include 5-7 relevant SEO keywords'}${outlineHint}
+  if (existingSections && existingSections.length > 0) {
+    metadata = await generateSeoMetadataForExistingOutline(brief, existingSections, options);
+    workingSections = existingSections.map((sec) => ({
+      ...sec,
+      generationError: undefined,
+    }));
+  } else {
+    const outlineResult = await generateBlogOutlineAndSeo(brief, options);
+    metadata = {
+      title: outlineResult.title,
+      titleSuggestions: outlineResult.titleSuggestions,
+      slug: outlineResult.slug,
+      metaTitle: outlineResult.metaTitle,
+      metaDescription: outlineResult.metaDescription,
+      excerpt: outlineResult.excerpt,
+      coverImage: outlineResult.coverImage,
+      keywords: outlineResult.keywords,
+    };
+    workingSections = (outlineResult.sections || []).map((sec) => ({
+      ...sec,
+      generationError: undefined,
+    }));
+  }
 
-Return exact JSON:
-{
-  "title": "Main article title",
-  "titleSuggestions": ["Alt title 1", "Alt title 2", "Alt title 3"],
-  "slug": "clean-url-slug",
-  "metaTitle": "SEO title <= 60 chars",
-  "metaDescription": "135-160 character SEO description",
-  "excerpt": "2-sentence article excerpt",
-  "keywords": ["kw1", "kw2", "kw3", "kw4", "kw5"],
-  "sections": [
-    { "heading": "Section H2 Title", "body": "Rich multi-paragraph markdown content..." }
-  ]
-}`;
+  const baseSnapshot: Partial<BlogArticleDraft> = {
+    ...metadata,
+    sections: [...workingSections],
+  };
 
-  const data = await requestBlogLlmJson<GeneratedArticlePayload>(systemPrompt, userPrompt, options);
-  const title = data.title?.trim() || brief.topic.trim() || 'Untitled Blog Article';
-  const slug = slugifyTitle(data.slug || title);
+  options?.onOutlineReady?.(baseSnapshot);
+
+  const total = workingSections.length;
+  const articleTitle = metadata.title || brief.topic || 'Untitled Blog Article';
+  const keywords = metadata.keywords || brief.keywords;
+
+  for (let i = 0; i < total; i++) {
+    throwIfAborted(options?.signal);
+
+    options?.onProgress?.({
+      stage: 'section',
+      current: i + 1,
+      total,
+      message: `Writing section ${i + 1} of ${total}...`,
+    });
+
+    try {
+      const generatedSection = await generateSingleBlogSection(
+        brief,
+        {
+          articleTitle,
+          keywords,
+          sections: workingSections,
+          sectionIndex: i,
+        },
+        options,
+      );
+
+      workingSections[i] = {
+        ...workingSections[i],
+        heading: generatedSection.heading,
+        body: generatedSection.body,
+        generationError: undefined,
+      };
+    } catch (error) {
+      if (isAbortError(error, options?.signal)) {
+        const abortErr = new Error('Generation cancelled by user. Completed sections were preserved.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+
+      const errorMessage = error instanceof Error ? error.message : 'Section generation failed.';
+      workingSections[i] = {
+        ...workingSections[i],
+        generationError: errorMessage,
+      };
+    }
+
+    options?.onSectionGenerated?.(i, {
+      ...metadata,
+      sections: [...workingSections],
+    });
+  }
 
   return {
-    title,
-    titleSuggestions: Array.isArray(data.titleSuggestions)
-      ? data.titleSuggestions.map((t) => String(t).trim()).filter(Boolean)
-      : [],
-    slug,
-    metaTitle: (data.metaTitle?.trim() || title).slice(0, 60),
-    metaDescription: (data.metaDescription?.trim() || data.excerpt?.trim() || '').slice(0, 165),
-    excerpt: data.excerpt?.trim() || '',
-    coverImage: getDefaultCoverImage(slug),
-    keywords:
-      Array.isArray(data.keywords) && data.keywords.length > 0
-        ? data.keywords.map((k) => String(k).trim()).filter(Boolean)
-        : brief.keywords,
-    sections: normalizeSections(data.sections, brief.topic),
+    ...metadata,
+    sections: workingSections,
   };
 }
 
@@ -506,8 +701,8 @@ ${section.body}`;
   const result = await requestBlogLlmJson<{ heading?: string; body?: string }>(systemPrompt, userPrompt, options);
 
   return {
-    heading: result.heading?.trim() || section.heading,
-    body: result.body?.trim() || section.body,
+    heading: sanitizeModelField(result.heading) || section.heading,
+    body: sanitizeModelField(result.body) || section.body,
   };
 }
 
@@ -534,8 +729,10 @@ Write strictly in ${draft.language} matching a ${draft.tone} tone.`;
 
   return {
     id: createId('sec'),
-    heading: result.heading?.trim() || (blockType === 'takeaways' ? 'Key Takeaways' : 'Frequently Asked Questions'),
-    body: result.body?.trim() || '',
+    heading:
+      sanitizeModelField(result.heading) ||
+      (blockType === 'takeaways' ? 'Key Takeaways' : 'Frequently Asked Questions'),
+    body: sanitizeModelField(result.body),
     kind: blockType,
   };
 }

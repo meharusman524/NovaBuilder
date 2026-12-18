@@ -25,7 +25,7 @@ import OllamaProvider from '~/lib/modules/llm/providers/ollama';
 import { createMessage, getMessageText } from '~/lib/persistence/messageMigration';
 import type { DesignScheme } from '~/types/design-scheme';
 import type { IProviderSetting } from '~/types/model';
-import { createStreamingTokenCleaner } from '~/utils/cleanModelTokens';
+import { cleanModelTokens, createStreamingTokenCleaner } from '~/utils/cleanModelTokens';
 import { DEFAULT_MODEL, MODIFICATIONS_TAG_NAME, WORK_DIR } from '~/utils/constants';
 import { createScopedLogger } from '~/utils/logger';
 import { allowedHTMLElements } from '~/utils/markdown';
@@ -80,7 +80,7 @@ function getCompletionTokenLimit(modelDetails: any): number {
 
 function sanitizeText(text: string): string {
   let sanitized = text.replace(/<div class=\\"__boltThought__\\">.*?<\/div>/s, '');
-  sanitized = sanitized.replace(/<think>.*?<\/think>/s, '');
+  sanitized = cleanModelTokens(sanitized);
   sanitized = sanitized.replace(/<boltAction type="file" filePath="package-lock\.json">[\s\S]*?<\/boltAction>/g, '');
 
   return sanitized.trim();

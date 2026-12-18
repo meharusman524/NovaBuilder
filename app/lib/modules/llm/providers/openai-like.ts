@@ -165,8 +165,12 @@ export default class OpenAILikeProvider extends BaseProvider {
             }
           }
         }
-      } catch (err) {
-        logger.debug(`${this.name}: Failed to fetch models from ${url}:`, err);
+      } catch (err: any) {
+        if (err?.name === 'AbortError' || err?.message?.includes('timeout') || err?.name === 'TimeoutError') {
+          // Suppress timeout logs in sandbox
+        } else {
+          logger.debug(`${this.name}: Failed to fetch models from ${url}:`, err);
+        }
       }
     }
 

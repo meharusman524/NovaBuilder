@@ -1,6 +1,7 @@
 import { useStore } from '@nanostores/react';
 import * as RadixDialog from '@radix-ui/react-dialog';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   BookOpenText,
@@ -13,6 +14,7 @@ import {
   Globe,
   HelpCircle,
   Image as ImageIcon,
+  Link2,
   ListChecks,
   Loader2,
   Plus,
@@ -20,14 +22,18 @@ import {
   Rocket,
   Search,
   Sparkles,
+  Square,
   Trash2,
+  Undo2,
+  Redo2,
   Upload,
   Wand2,
   X,
 } from 'lucide-react';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { toast } from 'react-toastify';
+import { BlogAnalyticsDashboard } from '~/components/blog/BlogAnalyticsDashboard';
 import { PublishGuideSection, type GuidePlatform } from '~/components/blog/PublishGuideSection';
 import { SeoAnalyzerPanel } from '~/components/blog/SeoAnalyzerPanel';
 import {
@@ -35,6 +41,7 @@ import {
   buildOfflineStructuredBlock,
   generateBlogOutlineAndSeo,
   generateFullBlogArticle,
+  generateSingleBlogSection,
   generateStructuredBlock,
   persistBlogLlmSelection,
   resolveActiveLlmConfig,
@@ -47,6 +54,7 @@ import {
   BLOG_TONES,
   blogDraftsStore,
   compileDraftToHtml,
+  compileDraftToJson,
   compileDraftToMarkdown,
   computeArticleMetrics,
   createEmptyDraft,
@@ -56,6 +64,7 @@ import {
   getDefaultCoverImage,
   initBlogDrafts,
   isDeterministicSeedCover,
+  isRtlLanguage,
   isUploadedCoverImage,
   loadSavedBloggerSitePrefs,
   loadSavedWordPressSitePrefs,
@@ -81,6 +90,8 @@ import {
   launchNewBlogSiteWithDraft,
   scaffoldBlogRouteInActiveProject,
 } from '~/lib/blog/blogSiteBridge';
+import { probeLocalProviderModels } from '~/lib/modules/llm/local-discovery';
+import { providersStore } from '~/lib/stores/settings';
 import { workbenchStore } from '~/lib/stores/workbench';
 import type {
   BlogArticleBrief,
@@ -99,7 +110,7 @@ interface BlogStudioModalProps {
   initialTopic?: string;
 }
 
-type StudioViewTab = 'editor' | 'seo-preview' | 'seo-analyzer' | 'external-publish';
+type StudioViewTab = 'editor' | 'seo-preview' | 'seo-analyzer' | 'dashboard' | 'external-publish';
 
 export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModalProps) {
   const navigate = useNavigate();
@@ -113,6 +124,9 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
   const [rewritingSectionId, setRewritingSectionId] = useState<string | null>(null);
   const [customInstructionTarget, setCustomInstructionTarget] = useState<string | null>(null);
   const [customInstructionText, setCustomInstructionText] = useState('');
+  const [generationProgress, setGenerationProgress] = useState<string | null>(null);
+  const generationAbortRef = useRef<AbortController | null>(null);
+  const [retryingSectionId, setRetryingSectionId] = useState<string | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
   const [coverImageError, setCoverImageError] = useState(false);
   const [coverUploadBusy, setCoverUploadBusy] = useState(false);
@@ -131,9 +145,18 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
   const [wpPublishedLink, setWpPublishedLink] = useState<string | null>(null);
 
   const [bloggerBlogId, setBloggerBlogId] = useState(() => loadSavedBloggerSitePrefs().blogId);
-  const [bloggerBlogName] = useState(() => loadSavedBloggerSitePrefs().blogName || '');
-  const [bloggerToken, setBloggerToken] = useState(() => loadSavedBloggerSitePrefs().accessToken || '');
-  const [bloggerApiKey, setBloggerApiKey] = useState(() => loadSavedBloggerSitePrefs().apiKey || '');
+  const [bloggerBlogName, setBloggerBlogName] = useState(() => loadSavedBloggerSitePrefs().blogName || '');
+  const [bloggerLookupUrl, setBloggerLookupUrl] = useState(() => loadSavedBloggerSitePrefs().blogUrl || '');
+  const [bloggerToken, setBloggerToken] = useState('');
+  const [bloggerApiKey, setBloggerApiKey] = useState('');
+  const [bloggerLabelsInput, setBloggerLabelsInput] = useState('');
+  const [bloggerOAuthConfigured, setBloggerOAuthConfigured] = useState(false);
+  const [bloggerOAuthConnected, setBloggerOAuthConnected] = useState(false);
+  const [bloggerHasRefreshToken, setBloggerHasRefreshToken] = useState(false);
+  const [bloggerHasServerApiKey, setBloggerHasServerApiKey] = useState(false);
+  const [bloggerOAuthBlogs, setBloggerOAuthBlogs] = useState<Array<{ id: string; name: string; url: string }>>([]);
+  const [bloggerOAuthBusy, setBloggerOAuthBusy] = useState(false);
+  const [bloggerLookupBusy, setBloggerLookupBusy] = useState(false);
   const [bloggerPublishMode, setBloggerPublishMode] = useState<'draft' | 'publish' | 'schedule'>('draft');
   const [bloggerScheduledAt, setBloggerScheduledAt] = useState('');
   const [bloggerIncludeCover, setBloggerIncludeCover] = useState(true);
@@ -149,9 +172,27 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
   const [selectedProviderName, setSelectedProviderName] = useState(initialLlm.providerName);
   const [selectedModelName, setSelectedModelName] = useState(initialLlm.modelName);
 
+  const [discoveredModels, setDiscoveredModels] = useState<Record<string, string[]>>({});
+  const [isProbingModels, setIsProbingModels] = useState(false);
+  const [modelProbeStatus, setModelProbeStatus] = useState<string | null>(null);
+  const [quotaWarning, setQuotaWarning] = useState<string | null>(null);
+
+  const [history, setHistory] = useState<BlogArticleDraft[]>([]);
+  const [historyIndex, setHistoryIndex] = useState(-1);
+  const isHistoryNavigatingRef = useRef(false);
+
+  const [selectionToolbar, setSelectionToolbar] = useState<{
+    sectionId: string;
+    text: string;
+    start: number;
+    end: number;
+  } | null>(null);
+
   const activeDraft = useMemo(() => {
     return drafts.find((item) => item.id === activeDraftId) || drafts[0] || createEmptyDraft();
   }, [drafts, activeDraftId]);
+
+  const isRtl = useMemo(() => isRtlLanguage(activeDraft.language), [activeDraft.language]);
 
   const activeLlm = useMemo(
     () =>
@@ -162,28 +203,174 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
     [selectedProviderName, selectedModelName, open],
   );
 
+  const probeProviderModels = useCallback(async (providerName: string) => {
+    setIsProbingModels(true);
+    setModelProbeStatus(null);
+
+    try {
+      const allSettings = providersStore.get();
+      const providerConfig = allSettings[providerName];
+      const baseUrl = providerConfig?.settings?.baseUrl;
+      const customModelsStr = providerConfig?.settings?.customModels;
+
+      const customModels = customModelsStr
+        ? customModelsStr
+            .split(',')
+            .map((s: string) => s.trim())
+            .filter(Boolean)
+        : [];
+
+      if (providerName === 'Ollama' || providerName === 'LMStudio') {
+        const probed = await probeLocalProviderModels(providerName, baseUrl, 3000);
+        const probedNames = probed.map((m) => m.name).filter(Boolean);
+        const combined = Array.from(new Set([...probedNames, ...customModels]));
+
+        setDiscoveredModels((prev) => ({
+          ...prev,
+          [providerName]: combined,
+        }));
+
+        if (combined.length > 0) {
+          setModelProbeStatus(`${combined.length} installed model(s) detected locally`);
+          setSelectedModelName((curr) => {
+            const next = combined.includes(curr) ? curr : combined[0];
+            persistBlogLlmSelection(providerName, next);
+
+            return next;
+          });
+        } else {
+          const defaultPort = providerName === 'Ollama' ? '11434' : '1234';
+          setModelProbeStatus(
+            `No models detected in ${providerName} (${baseUrl || `http://127.0.0.1:${defaultPort}`}). Make sure ${providerName} is running with downloaded models.`,
+          );
+        }
+      } else if (providerConfig?.isCustom) {
+        const providerSettingMap: Record<string, any> = {};
+        Object.keys(allSettings).forEach((k) => {
+          providerSettingMap[k] = allSettings[k].settings;
+        });
+
+        try {
+          const res = await fetch(`/api/models?providers=${encodeURIComponent(providerName)}`, {
+            headers: {
+              'X-Provider-Settings': JSON.stringify(providerSettingMap),
+            },
+          });
+
+          if (res.ok) {
+            const data = (await res.json()) as { modelList?: Array<{ name: string; provider?: string }> };
+
+            const fetched = (data.modelList || [])
+              .filter((m) => !m.provider || m.provider === providerName)
+              .map((m) => m.name)
+              .filter(Boolean);
+
+            const combined = Array.from(new Set([...fetched, ...customModels]));
+
+            if (combined.length > 0) {
+              setDiscoveredModels((prev) => ({
+                ...prev,
+                [providerName]: combined,
+              }));
+              setSelectedModelName((curr) => {
+                const next = combined.includes(curr) ? curr : combined[0];
+                persistBlogLlmSelection(providerName, next);
+
+                return next;
+              });
+            }
+          }
+        } catch {
+          // ignore network failure
+        }
+      } else if (customModels.length > 0) {
+        setDiscoveredModels((prev) => ({
+          ...prev,
+          [providerName]: customModels,
+        }));
+      }
+    } catch (err: any) {
+      setModelProbeStatus(`Probe error: ${err?.message || 'Connection failed'}`);
+    } finally {
+      setIsProbingModels(false);
+    }
+  }, []);
+
+  const allProviderSettings = useStore(providersStore);
+
+  const providerList = useMemo(() => {
+    const all = Object.values(allProviderSettings);
+    const enabled = all.filter((p) => p.settings?.enabled);
+
+    const list = (enabled.length > 0 ? enabled : all).map((p) => ({
+      name: p.name,
+      displayName: p.displayName || p.name,
+      isCustom: p.isCustom || false,
+      staticModels: p.staticModels || [],
+    }));
+
+    if (list.length > 0) {
+      return list;
+    }
+
+    return PROVIDER_LIST.map((p) => ({
+      name: p.name,
+      displayName: p.displayName || p.name,
+      isCustom: p.isCustom || false,
+      staticModels: p.staticModels || [],
+    }));
+  }, [allProviderSettings]);
+
   const availableModelsForProvider = useMemo(() => {
-    const providerMeta = PROVIDER_LIST.find((p) => p.name === selectedProviderName);
+    const dynamic = discoveredModels[selectedProviderName];
+
+    if (dynamic && dynamic.length > 0) {
+      return dynamic;
+    }
+
+    const allSettings = providersStore.get();
+    const providerConfig = allSettings[selectedProviderName];
+    const customModelsStr = providerConfig?.settings?.customModels;
+
+    const customModels = customModelsStr
+      ? customModelsStr
+          .split(',')
+          .map((s: string) => s.trim())
+          .filter(Boolean)
+      : [];
+
+    if (customModels.length > 0) {
+      return customModels;
+    }
+
+    const staticModelsFromConfig = providerConfig?.staticModels?.map((m) => m.name) || [];
+
+    if (staticModelsFromConfig.length > 0) {
+      return staticModelsFromConfig;
+    }
+
+    const providerMeta = providerList.find((p) => p.name === selectedProviderName);
     const staticModels = providerMeta?.staticModels?.map((m) => m.name) || [];
 
     if (staticModels.length > 0) {
       return staticModels;
     }
 
-    if (selectedProviderName === 'Ollama') {
-      return ['qwen3.5:4b', 'llama3.2:8b', 'deepseek-coder-v2', 'codegemma:7b'];
+    if (selectedProviderName === 'Ollama' || selectedProviderName === 'LMStudio') {
+      return selectedModelName ? [selectedModelName] : [];
     }
 
     return [selectedModelName || 'local-model'];
-  }, [selectedProviderName, selectedModelName]);
+  }, [selectedProviderName, selectedModelName, discoveredModels, providerList]);
 
   useEffect(() => {
     if (open) {
       const next = resolveActiveLlmConfig();
       setSelectedProviderName(next.providerName);
       setSelectedModelName(next.modelName);
+      void probeProviderModels(next.providerName);
     }
-  }, [open]);
+  }, [open, probeProviderModels]);
 
   const metrics = useMemo(() => computeArticleMetrics(activeDraft), [activeDraft]);
   const seoAnalysis = useMemo(() => analyzeBlogSeo(activeDraft), [activeDraft]);
@@ -223,7 +410,6 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
     }
   }, [activeDraft.id, activeDraft.publishedToBlogger, bloggerBlogId]);
 
-  const bloggerLookupUrl = '';
   const bloggerPopupRef = useRef<Window | null>(null);
   const bloggerPollTimerRef = useRef<number | null>(null);
 
@@ -234,25 +420,275 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
     }
   };
 
-  useEffect(() => {
-    if (typeof window !== 'undefined') {
-      const win = window as unknown as Record<string, unknown>;
-      win.bloggerPopupRef = bloggerPopupRef;
-      win.bloggerPollTimerRef = bloggerPollTimerRef;
-      win.bloggerLookupUrl = bloggerLookupUrl;
-      win.stopBloggerPopupPoll = stopBloggerPopupPoll;
+  const fetchBloggerOAuthStatus = async () => {
+    if (typeof fetch !== 'function') {
+      return;
     }
 
+    try {
+      const response = await fetch('/api/blog/blogger-oauth/status', {
+        method: 'GET',
+        credentials: 'include',
+      });
+
+      if (!response.ok) {
+        return;
+      }
+
+      const data = (await response.json().catch(() => ({}))) as {
+        configured?: boolean;
+        hasApiKey?: boolean;
+        connected?: boolean;
+        hasRefreshToken?: boolean;
+        blogs?: Array<{ id: string; name: string; url: string }>;
+      };
+
+      setBloggerOAuthConfigured(Boolean(data.configured));
+      setBloggerHasServerApiKey(Boolean(data.hasApiKey));
+      setBloggerOAuthConnected(Boolean(data.connected));
+      setBloggerHasRefreshToken(Boolean(data.hasRefreshToken));
+
+      const blogs = Array.isArray(data.blogs) ? data.blogs : [];
+      setBloggerOAuthBlogs(blogs);
+
+      if (data.connected && blogs.length > 0) {
+        const saved = loadSavedBloggerSitePrefs();
+
+        const preferred =
+          blogs.find((b) => b.id === saved.blogId) || blogs.find((b) => b.id === bloggerBlogId.trim()) || blogs[0];
+
+        if (preferred) {
+          setBloggerBlogId(preferred.id);
+          setBloggerBlogName(preferred.name);
+          setBloggerLookupUrl(preferred.url || '');
+          saveBloggerSitePrefs({
+            blogId: preferred.id,
+            blogName: preferred.name,
+            blogUrl: preferred.url,
+          });
+        }
+      }
+    } catch {
+      // Ignore background OAuth status fetch failures
+    }
+  };
+
+  useEffect(() => {
+    if (open && viewTab === 'external-publish') {
+      void fetchBloggerOAuthStatus();
+    }
+  }, [open, viewTab]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') {
+      return undefined;
+    }
+
+    const handleOAuthMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) {
+        return;
+      }
+
+      const payload = event.data as { type?: string; error?: string } | null;
+
+      if (!payload?.type) {
+        return;
+      }
+
+      if (payload.type === 'BLOGGER_OAUTH_SUCCESS') {
+        stopBloggerPopupPoll();
+        setBloggerError(null);
+        setBloggerOAuthBusy(false);
+        void fetchBloggerOAuthStatus();
+        toast.success('Connected Google Blogger account!');
+      } else if (payload.type === 'BLOGGER_OAUTH_ERROR') {
+        stopBloggerPopupPoll();
+        setBloggerOAuthBusy(false);
+        setBloggerError(payload.error || 'Google Blogger OAuth authorization failed.');
+      }
+    };
+
+    window.addEventListener('message', handleOAuthMessage);
+
     return () => {
+      window.removeEventListener('message', handleOAuthMessage);
       stopBloggerPopupPoll();
+      generationAbortRef.current?.abort();
     };
   }, []);
 
+  const handleConnectBloggerOAuth = async () => {
+    setBloggerError(null);
+    setBloggerOAuthBusy(true);
+
+    try {
+      const response = await fetch('/api/blog/blogger-oauth/url', {
+        method: 'GET',
+        credentials: 'include',
+      });
+
+      const data = (await response.json().catch(() => ({}))) as { url?: string; error?: string };
+
+      if (!response.ok || !data.url) {
+        setBloggerError(
+          data.error ||
+            'Google Blogger OAuth is not configured on the server yet. Paste an OAuth Access Token manually or configure GOOGLE_BLOGGER_CLIENT_ID.',
+        );
+        setBloggerOAuthBusy(false);
+
+        return;
+      }
+
+      const popup = window.open(data.url, 'novabuilder-blogger-oauth', 'width=560,height=680');
+
+      if (!popup) {
+        setBloggerError('Browser blocked the Google sign-in popup. Allow popups for this site and try again.');
+        setBloggerOAuthBusy(false);
+
+        return;
+      }
+
+      bloggerPopupRef.current = popup;
+      stopBloggerPopupPoll();
+      bloggerPollTimerRef.current = window.setInterval(() => {
+        if (!bloggerPopupRef.current || bloggerPopupRef.current.closed) {
+          stopBloggerPopupPoll();
+          setBloggerOAuthBusy(false);
+          void fetchBloggerOAuthStatus();
+        }
+      }, 600);
+    } catch (error) {
+      setBloggerOAuthBusy(false);
+      setBloggerError(error instanceof Error ? error.message : 'Could not initiate Google Blogger OAuth.');
+    }
+  };
+
+  const handleDisconnectBloggerOAuth = async () => {
+    setBloggerError(null);
+    setBloggerOAuthBusy(true);
+
+    try {
+      await fetch('/api/blog/blogger-oauth/disconnect', {
+        method: 'POST',
+        credentials: 'include',
+      });
+      setBloggerOAuthConnected(false);
+      setBloggerHasRefreshToken(false);
+      setBloggerOAuthBlogs([]);
+      toast.info('Disconnected Google Blogger account.');
+    } catch (error) {
+      setBloggerError(error instanceof Error ? error.message : 'Failed to disconnect Google Blogger.');
+    } finally {
+      setBloggerOAuthBusy(false);
+    }
+  };
+
+  const handleLookupBloggerByUrl = async () => {
+    const cleanUrl = bloggerLookupUrl.trim();
+
+    if (!cleanUrl) {
+      setBloggerError(
+        'Enter your public Blogger URL (for example, https://yourblog.blogspot.com) to look up its Blog ID.',
+      );
+      return;
+    }
+
+    setBloggerError(null);
+    setBloggerLookupBusy(true);
+
+    try {
+      const response = await fetch(`/api/blog/blogger-lookup?url=${encodeURIComponent(cleanUrl)}`, {
+        method: 'GET',
+        credentials: 'include',
+      });
+      const data = (await response.json().catch(() => ({}))) as {
+        id?: string;
+        name?: string;
+        url?: string;
+        error?: string;
+      };
+
+      if (!response.ok || !data.id) {
+        setBloggerError(data.error || `Could not find a Blogger site at ${cleanUrl}.`);
+        return;
+      }
+
+      setBloggerBlogId(data.id);
+      setBloggerBlogName(data.name || 'Blogger Site');
+      setBloggerLookupUrl(data.url || cleanUrl);
+      saveBloggerSitePrefs({
+        blogId: data.id,
+        blogName: data.name || 'Blogger Site',
+        blogUrl: data.url || cleanUrl,
+      });
+      toast.success(`Found Blogger site "${data.name || data.id}"!`);
+    } catch (error) {
+      setBloggerError(error instanceof Error ? error.message : 'Blogger URL lookup failed.');
+    } finally {
+      setBloggerLookupBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeDraft?.id && (history.length === 0 || history[historyIndex]?.id !== activeDraft.id)) {
+      setHistory([activeDraft]);
+      setHistoryIndex(0);
+    }
+  }, [activeDraft?.id]);
+
+  useEffect(() => {
+    const handleQuota = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail?.message || 'Storage quota exceeded. Draft kept in memory only.';
+      setQuotaWarning(detail);
+      toast.warn(detail, { autoClose: 5000 });
+    };
+
+    window.addEventListener('novabuilder:storage-quota-exceeded', handleQuota);
+
+    return () => window.removeEventListener('novabuilder:storage-quota-exceeded', handleQuota);
+  }, []);
+
   const updateActiveDraft = (patch: Partial<BlogArticleDraft>) => {
-    upsertBlogDraft({
+    const updated = {
       ...activeDraft,
       ...patch,
-    });
+    };
+
+    if (!isHistoryNavigatingRef.current) {
+      setHistory((prev) => {
+        const nextSlice = prev.slice(0, historyIndex + 1);
+        return [...nextSlice, updated].slice(-50);
+      });
+      setHistoryIndex((prev) => Math.min(prev + 1, 49));
+    }
+
+    upsertBlogDraft(updated);
+  };
+
+  const handleUndo = () => {
+    if (historyIndex > 0) {
+      isHistoryNavigatingRef.current = true;
+
+      const prev = history[historyIndex - 1];
+      setHistoryIndex(historyIndex - 1);
+      upsertBlogDraft(prev);
+      setTimeout(() => {
+        isHistoryNavigatingRef.current = false;
+      }, 50);
+    }
+  };
+
+  const handleRedo = () => {
+    if (historyIndex < history.length - 1) {
+      isHistoryNavigatingRef.current = true;
+
+      const next = history[historyIndex + 1];
+      setHistoryIndex(historyIndex + 1);
+      upsertBlogDraft(next);
+      setTimeout(() => {
+        isHistoryNavigatingRef.current = false;
+      }, 50);
+    }
   };
 
   const buildBriefFromDraft = (): BlogArticleBrief => ({
@@ -321,6 +757,11 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
     }
   };
 
+  const handleCancelGeneration = () => {
+    generationAbortRef.current?.abort();
+    generationAbortRef.current = null;
+  };
+
   const handleGenerateFullArticle = async () => {
     const brief = buildBriefFromDraft();
 
@@ -329,28 +770,113 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
       return;
     }
 
+    generationAbortRef.current?.abort();
+
+    const controller = new AbortController();
+    generationAbortRef.current = controller;
+
+    const targetDraftId = activeDraft.id;
+
+    const applyPatchSafely = (patch: Partial<BlogArticleDraft>) => {
+      const latest = blogDraftsStore.get().find((d) => d.id === targetDraftId) || activeDraft;
+      const keepCustomCover = Boolean(latest.coverImage.trim()) && !isDeterministicSeedCover(latest.coverImage);
+      upsertBlogDraft({
+        ...latest,
+        ...patch,
+        coverImage: keepCustomCover ? latest.coverImage : (patch.coverImage ?? latest.coverImage),
+        topic: brief.topic,
+      });
+    };
+
     setAiError(null);
     setIsGenerating('full');
+    setGenerationProgress('Generating article outline & SEO metadata...');
 
     try {
       const generated = await generateFullBlogArticle(brief, activeDraft.sections, {
         providerName: selectedProviderName,
         modelName: selectedModelName,
+        signal: controller.signal,
+        onProgress: (progress) => setGenerationProgress(progress.message),
+        onOutlineReady: (outlineSnapshot) => applyPatchSafely(outlineSnapshot),
+        onSectionGenerated: (_idx, partialSnapshot) => applyPatchSafely(partialSnapshot),
       });
-      const keepCustomCover =
-        Boolean(activeDraft.coverImage.trim()) && !isDeterministicSeedCover(activeDraft.coverImage);
-      updateActiveDraft({
-        ...generated,
-        coverImage: keepCustomCover ? activeDraft.coverImage : generated.coverImage,
-        topic: brief.topic,
-      });
+
+      applyPatchSafely(generated);
       setViewTab('editor');
-      toast.success('Full SEO blog article generated.');
+
+      const failedCount = (generated.sections || []).filter((s) => Boolean(s.generationError)).length;
+
+      if (failedCount > 0) {
+        toast.warning(`Generated article with ${failedCount} section(s) needing retry.`);
+      } else {
+        toast.success('Full SEO blog article generated.');
+      }
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Failed to generate article.';
-      setAiError(message);
+      if (error instanceof Error && error.name === 'AbortError') {
+        toast.info('Article generation stopped — completed sections were preserved.');
+      } else {
+        const message = error instanceof Error ? error.message : 'Failed to generate article.';
+        setAiError(message);
+      }
     } finally {
+      if (generationAbortRef.current === controller) {
+        generationAbortRef.current = null;
+      }
+
+      setGenerationProgress(null);
       setIsGenerating(null);
+    }
+  };
+
+  const handleRetryFailedSection = async (section: BlogSection, index: number) => {
+    setAiError(null);
+    setRetryingSectionId(section.id);
+
+    const targetDraftId = activeDraft.id;
+    const brief = buildBriefFromDraft();
+
+    try {
+      const regenerated = await generateSingleBlogSection(
+        brief,
+        {
+          articleTitle: activeDraft.title || brief.topic || 'Untitled Blog Article',
+          keywords: activeDraft.keywords,
+          sections: activeDraft.sections,
+          sectionIndex: index,
+        },
+        {
+          providerName: selectedProviderName,
+          modelName: selectedModelName,
+        },
+      );
+
+      const latest = blogDraftsStore.get().find((d) => d.id === targetDraftId) || activeDraft;
+      upsertBlogDraft({
+        ...latest,
+        sections: latest.sections.map((item) =>
+          item.id === section.id
+            ? {
+                ...item,
+                heading: regenerated.heading,
+                body: regenerated.body,
+                generationError: undefined,
+              }
+            : item,
+        ),
+      });
+      toast.success(`Regenerated section "${regenerated.heading}".`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Section retry failed.';
+      const latest = blogDraftsStore.get().find((d) => d.id === targetDraftId) || activeDraft;
+      upsertBlogDraft({
+        ...latest,
+        sections: latest.sections.map((item) =>
+          item.id === section.id ? { ...item, generationError: message } : item,
+        ),
+      });
+    } finally {
+      setRetryingSectionId(null);
     }
   };
 
@@ -416,6 +942,7 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
                 ...item,
                 heading: rewritten.heading,
                 body: rewritten.body,
+                generationError: undefined,
               }
             : item,
         ),
@@ -513,6 +1040,78 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
     );
   };
 
+  const handleDownloadHtml = () => {
+    const html = compileDraftToHtml(activeDraft);
+    triggerTextFileDownload(
+      `${slugifyTitle(activeDraft.slug || activeDraft.title)}.html`,
+      'text/html;charset=utf-8',
+      html,
+    );
+    toast.success('Downloaded standalone HTML file.');
+  };
+
+  const handleDownloadJson = () => {
+    const json = compileDraftToJson(activeDraft);
+    triggerTextFileDownload(
+      `${slugifyTitle(activeDraft.slug || activeDraft.title)}.json`,
+      'application/json;charset=utf-8',
+      json,
+    );
+    toast.success('Downloaded draft JSON file.');
+  };
+
+  const handleSelectionAction = async (action: 'Rewrite' | 'Simplify' | 'Fix Grammar' | 'Humanize') => {
+    if (!selectionToolbar) {
+      return;
+    }
+
+    const { sectionId, text, start, end } = selectionToolbar;
+    const sec = activeDraft.sections.find((s) => s.id === sectionId);
+
+    if (!sec) {
+      return;
+    }
+
+    setRewritingSectionId(sectionId);
+
+    try {
+      const instruction =
+        action === 'Rewrite'
+          ? `Rewrite this selected passage with high punch and natural flow: "${text}"`
+          : action === 'Simplify'
+            ? `Simplify this passage to be clear, direct, and easy to read: "${text}"`
+            : action === 'Fix Grammar'
+              ? `Fix grammatical errors, awkward phrasing, and flow in this text: "${text}"`
+              : `Humanize this text so it sounds warm, authentic, natural, and conversational: "${text}"`;
+
+      const prompt = `You are an expert editor polishing a specific snippet of text in a blog article.
+Target language: ${activeDraft.language}
+Tone: ${activeDraft.tone}
+
+Original snippet:
+${text}
+
+Task: ${instruction}
+
+Output ONLY the revised snippet text. Do not wrap in quotes or add preamble.`;
+
+      const rewritten = await generateSingleBlogSection(activeDraft, prompt, activeLlm);
+      const cleaned = rewritten.body.trim();
+
+      if (cleaned) {
+        const nextBody = sec.body.substring(0, start) + cleaned + sec.body.substring(end);
+        handleUpdateSection(sectionId, { body: nextBody });
+        toast.success(`Applied AI ${action} to selection.`);
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'AI selection polish failed.';
+      setAiError(message);
+    } finally {
+      setRewritingSectionId(null);
+      setSelectionToolbar(null);
+    }
+  };
+
   const handleDownloadWordPressXml = () => {
     const xml = compileDraftToWordPressWxr(activeDraft);
     triggerTextFileDownload(
@@ -559,6 +1158,30 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
     setBloggerError(null);
     setBloggerPublishedUrl(null);
 
+    const trimmedBlogId = bloggerBlogId.trim();
+
+    if (!trimmedBlogId) {
+      setBloggerError(
+        'Enter your numeric Blogger Blog ID, look up your blog URL, or connect Google Blogger before publishing.',
+      );
+      return;
+    }
+
+    const hasManualToken = Boolean(bloggerToken.trim());
+    const hasManualApiKey = Boolean(bloggerApiKey.trim());
+
+    if (!bloggerOAuthConnected && !hasManualToken) {
+      if (hasManualApiKey || bloggerHasServerApiKey) {
+        setBloggerError(
+          'Creating or updating Blogger posts requires connecting Google Blogger OAuth or pasting an OAuth Access Token (an API Key alone is read-only).',
+        );
+      } else {
+        setBloggerError('Connect Google Blogger via OAuth or enter a Google OAuth Access Token before publishing.');
+      }
+
+      return;
+    }
+
     if (bloggerPublishMode === 'schedule' && !bloggerScheduledAt.trim()) {
       setBloggerError('Choose a future date and time to schedule your Blogger post.');
       return;
@@ -566,14 +1189,22 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
 
     setBloggerBusy(true);
     saveBloggerSitePrefs({
-      blogId: bloggerBlogId,
+      blogId: trimmedBlogId,
       blogName: bloggerBlogName,
-      accessToken: bloggerToken,
-      apiKey: bloggerApiKey,
+      blogUrl: bloggerLookupUrl.trim() || undefined,
     });
 
+    const manualLabels = bloggerLabelsInput
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean);
+
     const parsedLabels = Array.from(
-      new Set([activeDraft.category, ...activeDraft.keywords].map((item) => item.trim()).filter(Boolean)),
+      new Set(
+        (manualLabels.length > 0 ? manualLabels : [activeDraft.category, ...activeDraft.keywords])
+          .map((item) => item.trim())
+          .filter(Boolean),
+      ),
     );
 
     const existingPostId =
@@ -858,6 +1489,17 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
                   </button>
                   <button
                     type="button"
+                    onClick={() => setViewTab('dashboard')}
+                    style={{
+                      backgroundColor: viewTab === 'dashboard' ? '#6D28D9' : 'transparent',
+                      color: viewTab === 'dashboard' ? '#FFFFFF' : '#9CA3AF',
+                    }}
+                    className="rounded-md px-2.5 py-1 text-xs font-medium transition whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Dashboard
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setViewTab('external-publish')}
                     style={{
                       backgroundColor: viewTab === 'external-publish' ? '#6D28D9' : 'transparent',
@@ -980,28 +1622,49 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
                       value={selectedProviderName}
                       onChange={(e) => {
                         const nextProvider = e.target.value;
-                        const meta = PROVIDER_LIST.find((p) => p.name === nextProvider);
-
-                        const nextModel =
-                          meta?.staticModels?.[0]?.name || (nextProvider === 'Ollama' ? 'qwen3.5:4b' : 'local-model');
+                        const meta = providerList.find((p) => p.name === nextProvider);
+                        const staticFirst = meta?.staticModels?.[0]?.name;
                         setSelectedProviderName(nextProvider);
-                        setSelectedModelName(nextModel);
-                        persistBlogLlmSelection(nextProvider, nextModel);
+
+                        if (staticFirst) {
+                          setSelectedModelName(staticFirst);
+                          persistBlogLlmSelection(nextProvider, staticFirst);
+                        }
+
                         setAiError(null);
+
+                        if (nextProvider === 'Ollama' || nextProvider === 'LMStudio') {
+                          void probeProviderModels(nextProvider);
+                        } else {
+                          setModelProbeStatus(null);
+                        }
                       }}
                       className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-2 py-1.5 text-xs text-gray-100 focus:border-purple-500/60 focus:outline-none"
                     >
-                      {PROVIDER_LIST.map((prov) => (
+                      {providerList.map((prov) => (
                         <option key={prov.name} value={prov.name}>
-                          {prov.name}
+                          {prov.displayName || prov.name} {prov.isCustom ? '(Custom)' : ''}
                         </option>
                       ))}
                     </select>
                   </div>
                   <div>
-                    <label htmlFor="blog-model-select" className="block text-xs font-medium text-gray-300 mb-1">
-                      Model
-                    </label>
+                    <div className="flex items-center justify-between mb-1">
+                      <label htmlFor="blog-model-select" className="text-xs font-medium text-gray-300">
+                        Model
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => void probeProviderModels(selectedProviderName)}
+                        disabled={isProbingModels}
+                        title="Refresh installed models from your PC"
+                        style={{ backgroundColor: 'transparent' }}
+                        className="inline-flex items-center gap-1 text-[11px] text-purple-300 hover:text-purple-200 disabled:opacity-50 cursor-pointer"
+                      >
+                        <RefreshCw size={10} className={isProbingModels ? 'animate-spin' : ''} />
+                        <span>{isProbingModels ? 'Probing...' : 'Refresh'}</span>
+                      </button>
+                    </div>
                     <select
                       id="blog-model-select"
                       value={selectedModelName}
@@ -1013,14 +1676,32 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
                       }}
                       className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-2 py-1.5 text-xs text-gray-100 focus:border-purple-500/60 focus:outline-none"
                     >
-                      {availableModelsForProvider.map((m) => (
-                        <option key={m} value={m}>
-                          {m}
-                        </option>
-                      ))}
+                      {availableModelsForProvider.length === 0 ? (
+                        <option value="">(No models detected)</option>
+                      ) : (
+                        availableModelsForProvider.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))
+                      )}
                     </select>
                   </div>
                 </div>
+
+                {modelProbeStatus && (
+                  <p
+                    className={`text-[11px] leading-tight ${
+                      modelProbeStatus.includes('No models') ||
+                      modelProbeStatus.includes('error') ||
+                      modelProbeStatus.includes('failed')
+                        ? 'text-amber-400'
+                        : 'text-emerald-400'
+                    }`}
+                  >
+                    {modelProbeStatus}
+                  </p>
+                )}
 
                 <div>
                   <label htmlFor="blog-topic-input" className="block text-xs font-medium text-gray-300 mb-1.5">
@@ -1029,10 +1710,13 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
                   <textarea
                     id="blog-topic-input"
                     rows={3}
+                    dir={isRtl ? 'rtl' : 'ltr'}
                     value={activeDraft.topic}
                     onChange={(e) => updateActiveDraft({ topic: e.target.value })}
                     placeholder="e.g., How small product teams ship fast with local-first AI workflows..."
-                    className="w-full rounded-xl border border-white/[0.1] bg-[#0B0918] px-3 py-2 text-xs text-gray-100 placeholder-gray-500 focus:border-purple-500/60 focus:outline-none resize-none"
+                    className={`w-full rounded-xl border border-white/[0.1] bg-[#0B0918] px-3 py-2 text-xs text-gray-100 placeholder-gray-500 focus:border-purple-500/60 focus:outline-none resize-none ${
+                      isRtl ? 'text-right' : ''
+                    }`}
                   />
                 </div>
 
@@ -1358,8 +2042,24 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
                     className="w-full inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold text-white shadow-lg hover:opacity-95 disabled:opacity-60 transition cursor-pointer"
                   >
                     {isGenerating === 'full' ? <Loader2 size={15} className="animate-spin" /> : <Sparkles size={15} />}
-                    <span>{isGenerating === 'full' ? 'Writing Full Article...' : 'Generate Full Article'}</span>
+                    <span>
+                      {isGenerating === 'full'
+                        ? generationProgress || 'Writing Full Article...'
+                        : 'Generate Full Article'}
+                    </span>
                   </button>
+
+                  {isGenerating === 'full' && (
+                    <button
+                      type="button"
+                      onClick={handleCancelGeneration}
+                      style={{ backgroundColor: '#2A1826' }}
+                      className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl border border-rose-500/35 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-950/50 cursor-pointer"
+                    >
+                      <Square size={11} />
+                      <span>Cancel Generation</span>
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -1409,6 +2109,25 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
 
               {/* Right Workspace: Editor or SERP/Social Preview */}
               <main className="flex flex-col min-h-0 overflow-hidden bg-[#0B0918]">
+                {quotaWarning && (
+                  <div
+                    role="alert"
+                    className="flex items-center justify-between gap-2 border-b border-amber-500/40 bg-amber-950/50 px-5 py-2 text-xs text-amber-200"
+                  >
+                    <div className="flex items-center gap-2">
+                      <AlertTriangle size={14} className="text-amber-400 shrink-0" />
+                      <span>{quotaWarning}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setQuotaWarning(null)}
+                      className="text-amber-300 hover:text-white text-xs underline cursor-pointer"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                )}
+
                 {/* Unboxed Tabular Metrics Bar */}
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] bg-[#0F0C20] px-5 py-2.5 text-xs text-gray-300 font-mono tabular-nums">
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -1471,6 +2190,7 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
                         <input
                           id="blog-title-input"
                           type="text"
+                          dir={isRtl ? 'rtl' : 'ltr'}
                           value={activeDraft.title}
                           onChange={(e) => {
                             const nextTitle = e.target.value;
@@ -1480,7 +2200,9 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
                             });
                           }}
                           placeholder="Enter compelling article headline..."
-                          className="w-full rounded-xl border border-white/[0.1] bg-[#0B0918] px-3.5 py-2.5 text-base font-semibold text-white placeholder-gray-500 focus:border-purple-500/60 focus:outline-none"
+                          className={`w-full rounded-xl border border-white/[0.1] bg-[#0B0918] px-3.5 py-2.5 text-base font-semibold text-white placeholder-gray-500 focus:border-purple-500/60 focus:outline-none ${
+                            isRtl ? 'text-right' : ''
+                          }`}
                         />
                       </div>
 
@@ -1529,10 +2251,13 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
                           <input
                             id="blog-meta-title-input"
                             type="text"
+                            dir={isRtl ? 'rtl' : 'ltr'}
                             value={activeDraft.metaTitle}
                             onChange={(e) => updateActiveDraft({ metaTitle: e.target.value })}
                             placeholder="<= 60 characters for Google SERP"
-                            className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-1.5 text-xs text-gray-100 placeholder-gray-500 focus:border-purple-500/60 focus:outline-none"
+                            className={`w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-1.5 text-xs text-gray-100 placeholder-gray-500 focus:border-purple-500/60 focus:outline-none ${
+                              isRtl ? 'text-right' : ''
+                            }`}
                           />
                         </div>
                       </div>
@@ -1545,10 +2270,13 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
                           <textarea
                             id="blog-excerpt-input"
                             rows={2}
+                            dir={isRtl ? 'rtl' : 'ltr'}
                             value={activeDraft.excerpt}
                             onChange={(e) => updateActiveDraft({ excerpt: e.target.value })}
                             placeholder="Concise 1-2 sentence hook for blog cards and readers..."
-                            className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-1.5 text-xs text-gray-100 placeholder-gray-500 focus:border-purple-500/60 focus:outline-none resize-none"
+                            className={`w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-1.5 text-xs text-gray-100 placeholder-gray-500 focus:border-purple-500/60 focus:outline-none resize-none ${
+                              isRtl ? 'text-right' : ''
+                            }`}
                           />
                         </div>
                         <div>
@@ -1558,16 +2286,19 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
                           <textarea
                             id="blog-meta-desc-input"
                             rows={2}
+                            dir={isRtl ? 'rtl' : 'ltr'}
                             value={activeDraft.metaDescription}
                             onChange={(e) => updateActiveDraft({ metaDescription: e.target.value })}
                             placeholder="135-160 character search snippet..."
-                            className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-1.5 text-xs text-gray-100 placeholder-gray-500 focus:border-purple-500/60 focus:outline-none resize-none"
+                            className={`w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-1.5 text-xs text-gray-100 placeholder-gray-500 focus:border-purple-500/60 focus:outline-none resize-none ${
+                              isRtl ? 'text-right' : ''
+                            }`}
                           />
                         </div>
                       </div>
                     </section>
 
-                    {/* Toolbar: Sections, Takeaways, FAQ, Exports */}
+                    {/* Toolbar: Sections, Takeaways, FAQ, Undo/Redo, Exports */}
                     <div className="space-y-2">
                       <div className="text-[11px] font-medium text-gray-400">
                         Article Body Sections — add headings &amp; paragraphs manually, or click Generate Full Article
@@ -1615,6 +2346,30 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2">
+                          <div className="flex items-center gap-1 border-r border-white/[0.1] pr-2 mr-0.5">
+                            <button
+                              type="button"
+                              disabled={historyIndex <= 0}
+                              onClick={handleUndo}
+                              title="Undo last change"
+                              style={{ backgroundColor: '#1A1630' }}
+                              className="inline-flex items-center gap-1 rounded-lg border border-white/[0.1] px-2 py-1.5 text-xs text-gray-200 hover:border-purple-400/45 disabled:opacity-30 cursor-pointer"
+                            >
+                              <Undo2 size={13} />
+                              <span>Undo</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={historyIndex >= history.length - 1}
+                              onClick={handleRedo}
+                              title="Redo change"
+                              style={{ backgroundColor: '#1A1630' }}
+                              className="inline-flex items-center gap-1 rounded-lg border border-white/[0.1] px-2 py-1.5 text-xs text-gray-200 hover:border-purple-400/45 disabled:opacity-30 cursor-pointer"
+                            >
+                              <Redo2 size={13} />
+                              <span>Redo</span>
+                            </button>
+                          </div>
                           <button
                             type="button"
                             onClick={() => void handleCopy('md')}
@@ -1649,6 +2404,24 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
                           >
                             <Download size={13} />
                             <span>Download .md</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleDownloadHtml}
+                            style={{ backgroundColor: '#1A1630' }}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] px-2.5 py-1.5 text-xs text-gray-200 hover:border-purple-400/45 whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            <FileCode2 size={13} />
+                            <span>Download .html</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleDownloadJson}
+                            style={{ backgroundColor: '#1A1630' }}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] px-2.5 py-1.5 text-xs text-gray-200 hover:border-purple-400/45 whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            <Download size={13} />
+                            <span>Export .json</span>
                           </button>
                           {workspaceStatus !== 'empty' && (
                             <button
@@ -1700,8 +2473,24 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
                             >
                               <div className="flex flex-wrap items-center justify-between gap-2">
                                 <div className="flex flex-1 items-center gap-2 min-w-[200px]">
-                                  <span className="font-mono text-xs text-purple-300 tabular-nums shrink-0">
-                                    H2 · {index + 1}
+                                  <select
+                                    aria-label={`Section ${index + 1} heading level`}
+                                    value={section.level || 'h2'}
+                                    onChange={(e) =>
+                                      handleUpdateSection(section.id, {
+                                        level: e.target.value as 'h1' | 'h2' | 'h3' | 'h4',
+                                      })
+                                    }
+                                    style={{ backgroundColor: '#1A1630' }}
+                                    className="font-mono text-xs font-semibold text-purple-300 rounded border border-white/[0.1] px-1.5 py-1 focus:outline-none cursor-pointer shrink-0"
+                                  >
+                                    <option value="h1">H1</option>
+                                    <option value="h2">H2</option>
+                                    <option value="h3">H3</option>
+                                    <option value="h4">H4</option>
+                                  </select>
+                                  <span className="font-mono text-xs text-gray-400 tabular-nums shrink-0">
+                                    · {index + 1}
                                   </span>
                                   {section.kind && section.kind !== 'standard' && (
                                     <span className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300 shrink-0">
@@ -1711,13 +2500,37 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
                                   <input
                                     type="text"
                                     aria-label={`Section ${index + 1} heading`}
+                                    dir={isRtl ? 'rtl' : 'ltr'}
                                     value={section.heading}
                                     onChange={(e) => handleUpdateSection(section.id, { heading: e.target.value })}
-                                    className="flex-1 rounded-lg border border-white/[0.08] bg-[#0B0918] px-3 py-1.5 text-sm font-semibold text-white focus:border-purple-500/60 focus:outline-none"
+                                    className={`flex-1 rounded-lg border border-white/[0.08] bg-[#0B0918] px-3 py-1.5 text-sm font-semibold text-white focus:border-purple-500/60 focus:outline-none ${
+                                      isRtl ? 'text-right' : ''
+                                    }`}
                                   />
                                 </div>
 
                                 <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const hasImage = section.imageUrl !== undefined;
+                                      handleUpdateSection(section.id, {
+                                        imageUrl: hasImage ? undefined : '',
+                                        imageCaption: hasImage ? undefined : '',
+                                      });
+                                    }}
+                                    title={
+                                      section.imageUrl !== undefined ? 'Remove section image' : 'Add section image'
+                                    }
+                                    style={{ backgroundColor: 'transparent' }}
+                                    className={`rounded-lg p-1.5 cursor-pointer ${
+                                      section.imageUrl !== undefined
+                                        ? 'text-purple-300 bg-purple-500/20'
+                                        : 'text-gray-400 hover:bg-white/[0.08] hover:text-white'
+                                    }`}
+                                  >
+                                    <ImageIcon size={13} />
+                                  </button>
                                   <button
                                     type="button"
                                     disabled={index === 0}
@@ -1750,14 +2563,114 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
                                 </div>
                               </div>
 
+                              {section.imageUrl !== undefined && (
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 rounded-xl border border-white/[0.08] bg-[#0F0C22] p-2.5">
+                                  <div>
+                                    <label className="block text-[10px] uppercase tracking-wider text-gray-400 mb-1">
+                                      Section Image URL
+                                    </label>
+                                    <input
+                                      type="text"
+                                      placeholder="https://example.com/section-chart.png"
+                                      value={section.imageUrl || ''}
+                                      onChange={(e) => handleUpdateSection(section.id, { imageUrl: e.target.value })}
+                                      className="w-full rounded-lg border border-white/[0.08] bg-[#0B0918] px-2.5 py-1.5 text-xs text-white placeholder-gray-500 focus:outline-none"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="block text-[10px] uppercase tracking-wider text-gray-400 mb-1">
+                                      Image Caption / Alt Text
+                                    </label>
+                                    <input
+                                      type="text"
+                                      placeholder="e.g., Workflow architecture diagram..."
+                                      value={section.imageCaption || ''}
+                                      onChange={(e) =>
+                                        handleUpdateSection(section.id, { imageCaption: e.target.value })
+                                      }
+                                      className="w-full rounded-lg border border-white/[0.08] bg-[#0B0918] px-2.5 py-1.5 text-xs text-white placeholder-gray-500 focus:outline-none"
+                                    />
+                                  </div>
+                                </div>
+                              )}
+
+                              {selectionToolbar && selectionToolbar.sectionId === section.id && (
+                                <div className="flex flex-wrap items-center gap-1 rounded-lg border border-purple-500/40 bg-[#1D173A] p-1.5 shadow-xl text-[11px] animate-in fade-in duration-150">
+                                  <span className="text-purple-300 font-semibold px-1">Selected Text AI Polish:</span>
+                                  {(['Rewrite', 'Simplify', 'Fix Grammar', 'Humanize'] as const).map((act) => (
+                                    <button
+                                      key={act}
+                                      type="button"
+                                      disabled={rewritingSectionId === section.id}
+                                      onClick={() => void handleSelectionAction(act)}
+                                      style={{ backgroundColor: '#2A214A' }}
+                                      className="rounded px-2 py-0.5 text-white hover:bg-purple-600/40 disabled:opacity-50 cursor-pointer"
+                                    >
+                                      {act}
+                                    </button>
+                                  ))}
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelectionToolbar(null)}
+                                    className="p-0.5 text-gray-400 hover:text-white cursor-pointer ml-1"
+                                    title="Close selection toolbar"
+                                  >
+                                    <X size={11} />
+                                  </button>
+                                </div>
+                              )}
+
                               <textarea
                                 rows={5}
                                 aria-label={`Section ${index + 1} body`}
+                                dir={isRtl ? 'rtl' : 'ltr'}
                                 value={section.body}
                                 onChange={(e) => handleUpdateSection(section.id, { body: e.target.value })}
+                                onSelect={(e) => {
+                                  const target = e.currentTarget;
+                                  const start = target.selectionStart;
+                                  const end = target.selectionEnd;
+                                  const text = target.value.substring(start, end).trim();
+
+                                  if (text.length >= 3) {
+                                    setSelectionToolbar({
+                                      sectionId: section.id,
+                                      text,
+                                      start,
+                                      end,
+                                    });
+                                  } else {
+                                    setSelectionToolbar((prev) => (prev?.sectionId === section.id ? null : prev));
+                                  }
+                                }}
                                 placeholder="Write or generate section markdown..."
-                                className="w-full rounded-xl border border-white/[0.08] bg-[#0B0918] px-3.5 py-2.5 text-xs sm:text-sm leading-relaxed text-gray-100 placeholder-gray-500 focus:border-purple-500/60 focus:outline-none"
+                                className={`w-full rounded-xl border border-white/[0.08] bg-[#0B0918] px-3.5 py-2.5 text-xs sm:text-sm leading-relaxed text-gray-100 placeholder-gray-500 focus:border-purple-500/60 focus:outline-none ${
+                                  isRtl ? 'text-right' : ''
+                                }`}
                               />
+
+                              {section.generationError && (
+                                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
+                                  <span className="inline-flex items-center gap-1.5">
+                                    <AlertTriangle size={13} className="shrink-0 text-amber-300" />
+                                    <span>Section generation issue: {section.generationError}</span>
+                                  </span>
+                                  <button
+                                    type="button"
+                                    disabled={retryingSectionId === section.id}
+                                    onClick={() => void handleRetryFailedSection(section, index)}
+                                    style={{ backgroundColor: '#2A214A' }}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-purple-400/35 px-2.5 py-1 text-[11px] font-semibold text-purple-100 hover:bg-purple-600/30 disabled:opacity-50 cursor-pointer"
+                                  >
+                                    {retryingSectionId === section.id ? (
+                                      <Loader2 size={11} className="animate-spin" />
+                                    ) : (
+                                      <RefreshCw size={11} />
+                                    )}
+                                    <span>Retry Section</span>
+                                  </button>
+                                </div>
+                              )}
 
                               {/* Inline Section Rewrite Toolbar */}
                               <div className="flex flex-wrap items-center gap-1.5 pt-1">
@@ -1829,9 +2742,14 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
                         <span>Live Google Search Result Preview</span>
                       </div>
 
-                      <div className="rounded-xl border border-white/[0.08] bg-[#0B0918] p-5 max-w-2xl space-y-1.5">
+                      <div
+                        dir={isRtl ? 'rtl' : 'ltr'}
+                        className={`rounded-xl border border-white/[0.08] bg-[#0B0918] p-5 max-w-2xl space-y-1.5 ${
+                          isRtl ? 'text-right' : ''
+                        }`}
+                      >
                         <div className="flex items-center gap-2 text-xs text-gray-300">
-                          <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#1A1630] border border-white/10">
+                          <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#1A1630] border border-white/10 shrink-0">
                             <Globe size={12} className="text-purple-300" />
                           </span>
                           <div>
@@ -1863,7 +2781,12 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
                         <span>OpenGraph Social Share Preview</span>
                       </div>
 
-                      <div className="max-w-xl overflow-hidden rounded-2xl border border-white/[0.1] bg-[#0B0918] shadow-xl">
+                      <div
+                        dir={isRtl ? 'rtl' : 'ltr'}
+                        className={`max-w-xl overflow-hidden rounded-2xl border border-white/[0.1] bg-[#0B0918] shadow-xl ${
+                          isRtl ? 'text-right' : ''
+                        }`}
+                      >
                         <div className="relative aspect-[1200/630] w-full bg-[#17132D] overflow-hidden">
                           {!coverImageError && !hasInvalidNonEmptyCover && resolvedCoverUrl ? (
                             <img
@@ -1911,6 +2834,39 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
                     }}
                     onRemoveKeyword={handleRemoveKeyword}
                     onJumpToEditor={() => setViewTab('editor')}
+                  />
+                )}
+
+                {viewTab === 'dashboard' && (
+                  <BlogAnalyticsDashboard
+                    drafts={drafts}
+                    activeDraftId={activeDraft.id}
+                    onSelectDraftAndEdit={(articleId) => {
+                      selectBlogDraft(articleId);
+                      setViewTab('editor');
+                    }}
+                    onAddKeywordToDraft={(articleId, keyword) => {
+                      const target = drafts.find((d) => d.id === articleId);
+                      const clean = keyword.trim();
+
+                      if (target && clean && !target.keywords.some((k) => k.toLowerCase() === clean.toLowerCase())) {
+                        upsertBlogDraft({
+                          ...target,
+                          keywords: [...target.keywords, clean],
+                        });
+                      }
+                    }}
+                    onRemoveKeywordFromDraft={(articleId, keyword) => {
+                      const target = drafts.find((d) => d.id === articleId);
+                      const lower = keyword.trim().toLowerCase();
+
+                      if (target && target.keywords.some((k) => k.toLowerCase() === lower)) {
+                        upsertBlogDraft({
+                          ...target,
+                          keywords: target.keywords.filter((k) => k.toLowerCase() !== lower),
+                        });
+                      }
+                    }}
                   />
                 )}
 
@@ -2108,9 +3064,111 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
                             <p className="text-xs font-medium text-gray-200">
                               Direct Blogger API v3 Posting Credentials &amp; Options
                             </p>
+
+                            {bloggerOAuthConnected ? (
+                              <div className="flex items-center gap-2">
+                                <span className="text-[11px] font-semibold text-emerald-300">
+                                  Google Blogger Connected
+                                  {bloggerHasRefreshToken ? ' · Auto-Refresh Active' : ''}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={bloggerOAuthBusy}
+                                  onClick={() => void handleDisconnectBloggerOAuth()}
+                                  style={{ backgroundColor: '#1A1630' }}
+                                  className="rounded-md border border-white/[0.12] px-2 py-1 text-[11px] text-gray-300 hover:border-rose-400/40 hover:text-rose-200 cursor-pointer"
+                                >
+                                  Disconnect
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={bloggerOAuthBusy}
+                                onClick={() => void handleConnectBloggerOAuth()}
+                                style={{ backgroundColor: '#1A1630' }}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-purple-400/40 px-2.5 py-1 text-[11px] font-semibold text-purple-200 hover:bg-purple-600/20 disabled:opacity-60 cursor-pointer"
+                              >
+                                {bloggerOAuthBusy ? (
+                                  <Loader2 size={11} className="animate-spin" />
+                                ) : (
+                                  <Link2 size={11} />
+                                )}
+                                <span>
+                                  {bloggerOAuthConfigured ? 'Connect Google Blogger' : 'Connect Google Blogger (OAuth)'}
+                                </span>
+                              </button>
+                            )}
                           </div>
 
+                          {bloggerOAuthConnected && bloggerOAuthBlogs.length > 0 && (
+                            <div>
+                              <label
+                                htmlFor="blogger-site-select"
+                                className="block text-xs font-medium text-gray-300 mb-1"
+                              >
+                                Select &amp; Save Your Blogger Site
+                              </label>
+                              <select
+                                id="blogger-site-select"
+                                value={bloggerBlogId}
+                                onChange={(e) => {
+                                  const nextId = e.target.value;
+                                  const chosen = bloggerOAuthBlogs.find((b) => b.id === nextId);
+                                  setBloggerBlogId(nextId);
+                                  setBloggerBlogName(chosen?.name || '');
+                                  setBloggerLookupUrl(chosen?.url || '');
+                                  saveBloggerSitePrefs({
+                                    blogId: nextId,
+                                    blogName: chosen?.name,
+                                    blogUrl: chosen?.url,
+                                  });
+                                }}
+                                className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-2 text-xs text-white focus:border-purple-500/60 focus:outline-none"
+                              >
+                                {bloggerOAuthBlogs.map((blog) => (
+                                  <option key={blog.id} value={blog.id}>
+                                    {blog.name} ({blog.url || blog.id})
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+
                           <div className="space-y-3">
+                            <div>
+                              <label
+                                htmlFor="blogger-lookup-url"
+                                className="block text-xs font-medium text-gray-300 mb-1"
+                              >
+                                Find Site by Public Blog URL
+                              </label>
+                              <div className="flex gap-1.5">
+                                <input
+                                  id="blogger-lookup-url"
+                                  type="url"
+                                  value={bloggerLookupUrl}
+                                  onChange={(e) => setBloggerLookupUrl(e.target.value)}
+                                  placeholder="https://yourblog.blogspot.com"
+                                  className="flex-1 rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-2 text-xs text-white placeholder-gray-500 focus:border-purple-500/60 focus:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={bloggerLookupBusy}
+                                  onClick={() => void handleLookupBloggerByUrl()}
+                                  style={{ backgroundColor: '#1A1630' }}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-white/[0.1] px-3 py-2 text-xs font-medium text-purple-200 hover:border-purple-400/45 whitespace-nowrap cursor-pointer disabled:opacity-60"
+                                >
+                                  {bloggerLookupBusy ? (
+                                    <Loader2 size={12} className="animate-spin" />
+                                  ) : (
+                                    <Search size={12} />
+                                  )}
+                                  <span>Find Blog ID</span>
+                                </button>
+                              </div>
+                            </div>
+
                             <div>
                               <label htmlFor="blogger-blog-id" className="block text-xs font-medium text-gray-300 mb-1">
                                 Blogger Blog ID {bloggerBlogName ? `(${bloggerBlogName})` : '(auto-saved)'}
@@ -2126,9 +3184,26 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
                             </div>
 
                             <div>
+                              <label
+                                htmlFor="blogger-labels-input"
+                                className="block text-xs font-medium text-gray-300 mb-1"
+                              >
+                                Post Labels / Tags
+                              </label>
+                              <input
+                                id="blogger-labels-input"
+                                type="text"
+                                value={bloggerLabelsInput}
+                                onChange={(e) => setBloggerLabelsInput(e.target.value)}
+                                placeholder="Comma-separated labels (defaults to Category & Keywords)"
+                                className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-2 text-xs text-white placeholder-gray-500 focus:border-purple-500/60 focus:outline-none"
+                              />
+                            </div>
+
+                            <div>
                               <div className="flex items-center justify-between gap-2 mb-1">
                                 <label htmlFor="blogger-token" className="block text-xs font-medium text-gray-300">
-                                  Google OAuth Access Token
+                                  Google OAuth Access Token {bloggerOAuthConnected ? '(optional — using OAuth)' : ''}
                                 </label>
                                 <a
                                   href="https://developers.google.com/oauthplayground"
@@ -2172,15 +3247,14 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
                                 saveBloggerSitePrefs({
                                   blogId: bloggerBlogId,
                                   blogName: bloggerBlogName,
-                                  accessToken: bloggerToken,
-                                  apiKey: bloggerApiKey,
+                                  blogUrl: bloggerLookupUrl.trim() || undefined,
                                 });
-                                toast.success('Blogger credentials saved successfully!');
+                                toast.success('Blogger site selection saved (tokens stay in session memory only).');
                               }}
                               style={{ backgroundColor: '#1A1630' }}
                               className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-purple-400/40 px-3 py-2 text-xs font-semibold text-purple-200 hover:bg-purple-600/20 cursor-pointer"
                             >
-                              Save Credentials
+                              Save Site Selection
                             </button>
                           </div>
 

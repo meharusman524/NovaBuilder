@@ -508,13 +508,13 @@ export default function LocalProvidersTab() {
                 onUpdateBaseUrl={(url) => handleUpdateBaseUrl(provider, url)}
                 onUpdateCustomModels={(models) => {
                   updateProviderSettings(provider.name, { ...provider.settings, customModels: models });
-                  toast.success(`${provider.displayName || provider.name} models updated`);
+                  toast(`${provider.displayName || provider.name} models updated`);
                 }}
                 onDelete={
                   provider.settings.isCustom
                     ? () => {
                         deleteCustomProvider(provider.name);
-                        toast.success(`Removed ${provider.displayName || provider.name}`);
+                        toast(`Removed ${provider.displayName || provider.name}`);
                       }
                     : undefined
                 }
