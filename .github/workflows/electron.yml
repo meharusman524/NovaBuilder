@@ -34,18 +34,18 @@ jobs:
 
     steps:
       - name: Check out Git repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           clean: true
           fetch-depth: 1
 
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
 
       - name: Install pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v5
         with:
           version: 9.15.0
 
@@ -55,7 +55,7 @@ jobs:
           echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_ENV"
 
       - name: Setup pnpm cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.STORE_PATH }}
           key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml', '**/package.json') }}
@@ -92,8 +92,8 @@ jobs:
       - name: Build Electron app
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NODE_OPTIONS: "--max_old_space_size=4096"
-          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          NODE_OPTIONS: '--max_old_space_size=4096'
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: |
           if [ "$RUNNER_OS" == "Windows" ]; then
             pnpm run electron:build:win --publish never
@@ -119,7 +119,7 @@ jobs:
           fi
 
       - name: Upload desktop artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: desktop-${{ matrix.os }}
           path: |
@@ -132,10 +132,41 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      # Attach each platform's assets to the release created by the caller.
+  # Publish once after the build matrix finishes to prevent concurrent GitHub Release API race conditions ("Too many retries").
+  publish:
+    needs: build
+    if: ${{ !cancelled() && (inputs.tag != '' || github.ref_type == 'tag' || github.ref_name == 'electron') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out Git repository
+        uses: actions/checkout@v6
+        with:
+          clean: true
+          fetch-depth: 1
+
+      - name: Download all desktop artifacts
+        uses: actions/download-artifact@v7
+        with:
+          pattern: desktop-*
+          merge-multiple: true
+          path: release-artifacts
+
+      - name: Check downloaded artifacts
+        id: artifacts
+        shell: bash
+        run: |
+          if compgen -G "release-artifacts/*" > /dev/null; then
+            echo "any=true" >> "$GITHUB_OUTPUT"
+            ls -la release-artifacts
+          else
+            echo "any=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish desktop artifacts
-        if: inputs.tag != '' || github.ref_type == 'tag' || github.ref_name == 'electron'
-        uses: softprops/action-gh-release@v2
+        if: steps.artifacts.outputs.any == 'true'
+        uses: softprops/action-gh-release@v3
         with:
           # Use the supplied tag for reusable and manual runs.
           tag_name: ${{ inputs.tag || github.ref_name }}
@@ -143,11 +174,11 @@ jobs:
           draft: ${{ !inputs.tag && github.event_name == 'push' && github.ref_type == 'branch' }}
           name: ${{ (inputs.tag || github.ref_type == 'tag') && format('Release {0}', inputs.tag || github.ref_name) || 'Electron Release' }}
           files: |
-            dist/*.exe
-            dist/*.dmg
-            dist/*.deb
-            dist/*.rpm
-            dist/*.AppImage
-            dist/*.zip
+            release-artifacts/*.exe
+            release-artifacts/*.dmg
+            release-artifacts/*.deb
+            release-artifacts/*.rpm
+            release-artifacts/*.AppImage
+            release-artifacts/*.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
