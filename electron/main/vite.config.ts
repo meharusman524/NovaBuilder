@@ -1,5 +1,8 @@
+import { builtinModules } from 'node:module';
 import { resolve } from 'node:path';
 import { defineConfig } from 'vite';
+
+const NODE_BUILTINS = builtinModules.flatMap((mod) => (mod.startsWith('node:') ? [mod] : [mod, `node:${mod}`]));
 
 export default defineConfig({
   publicDir: false,
@@ -12,27 +15,12 @@ export default defineConfig({
       external: [
         'vite',
         'electron',
-        ...[
-          'electron-log',
-
-          // electron-log uses fs internally
-          'fs',
-          'util',
-        ],
-
-        // Add all Node.js built-in modules as external
-        'node:fs',
-        'node:path',
-        'node:url',
-        'node:util',
-        'node:stream',
-        'node:events',
+        'electron-log',
         'electron-store',
         '@react-router/node',
         'react-router',
-
-        // "mime", // NOTE: don't enable. not working if it's external.
         'electron-updater',
+        ...NODE_BUILTINS,
       ],
       output: {
         dir: 'build/electron',
@@ -42,5 +30,8 @@ export default defineConfig({
     },
     minify: false,
     emptyOutDir: false,
+  },
+  esbuild: {
+    platform: 'node',
   },
 });

@@ -15,6 +15,7 @@ vi.mock('electron', () => ({
     removeHandler: vi.fn(),
     handle: vi.fn(),
   },
+  net: {},
 }));
 
 import {

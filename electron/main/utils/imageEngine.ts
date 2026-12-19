@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { app, ipcMain, type BrowserWindow } from 'electron';
+import { app, ipcMain, net, type BrowserWindow } from 'electron';
 import JSZip from 'jszip';
 
 export type LocalImageEngineStatus = 'ready' | 'optimizing' | 'standard';
@@ -180,8 +180,20 @@ export function stopImageEngine(): void {
   }
 }
 
-const DEFAULT_STALL_TIMEOUT_MS = 25_000;
+const DEFAULT_STALL_TIMEOUT_MS = 15_000;
 const MAX_DOWNLOAD_ATTEMPTS = 3;
+
+function getDownloadFetch(): typeof fetch {
+  try {
+    if (typeof net?.fetch === 'function') {
+      return (input, init) => net.fetch(input as string | Request, init as Parameters<typeof net.fetch>[1]);
+    }
+  } catch {
+    // Environments or test mocks without `electron.net` fall back to global `fetch`.
+  }
+
+  return fetch;
+}
 
 /**
  * Downloads a verified binary archive or GGUF model with HTTP Range resume support.
@@ -290,14 +302,21 @@ export async function downloadModelWithResume(options: {
 
     try {
       resetStallTimer();
+      console.info(
+        `[imageEngine] Downloading ${filename} (attempt ${attempt}/${maxAttempts}, resume=${existingBytes})`,
+      );
 
-      const response = await fetch(url, {
+      const activeFetch = getDownloadFetch();
+
+      const response = await activeFetch(url, {
         headers,
         redirect: 'follow',
         signal: attemptController.signal,
       });
 
       if (response.status === 416 && existingBytes > 0) {
+        console.warn(`[imageEngine] HTTP 416 on ${filename}; resetting partial file.`);
+
         try {
           fs.unlinkSync(partPath);
         } catch {
@@ -308,6 +327,8 @@ export async function downloadModelWithResume(options: {
       }
 
       if (!response.ok || !response.body) {
+        console.warn(`[imageEngine] HTTP ${response.status} downloading ${filename}`);
+
         if (attempt === maxAttempts) {
           return null;
         }
@@ -380,10 +401,13 @@ export async function downloadModelWithResume(options: {
       }
 
       fs.renameSync(partPath, targetPath);
+      console.info(`[imageEngine] Verified ${filename} (${expectedSize} bytes)`);
       options.onProgress?.(100);
 
       return targetPath;
-    } catch {
+    } catch (error) {
+      console.warn(`[imageEngine] Attempt ${attempt} failed for ${filename}:`, error);
+
       if (options.signal?.aborted || attempt === maxAttempts) {
         return null;
       }
