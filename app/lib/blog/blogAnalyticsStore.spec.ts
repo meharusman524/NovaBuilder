@@ -5,6 +5,9 @@ import {
   buildBlogDashboardSummary,
   formatDuration,
   getTodayIsoDate,
+  importBlogAnalyticsCsv,
+  matchBloggerPostsToDrafts,
+  parseCsvRows,
   recordArticleAnalyticsSnapshot,
   removeKeywordRanking,
   resetBlogAnalytics,
@@ -128,5 +131,120 @@ describe('Blog Studio analytics store', () => {
     expect(csv).toContain('Keyword Ranking');
     expect(csv).toContain('AI Blog Studio Guide');
     expect(csv).toContain('ai blog studio');
+  });
+
+  it('parses RFC-4180 CSV rows with BOM, quoted commas, and escaped quotes', () => {
+    const rows = parseCsvRows('\uFEFFArticle,Notes\r\n"Edge, ""Fast"" Caching","Line 1\nLine 2"\r\n\r\n');
+    expect(rows).toEqual([
+      ['Article', 'Notes'],
+      ['Edge, "Fast" Caching', 'Line 1\nLine 2'],
+    ]);
+  });
+
+  it('imports NovaBuilder exported CSV and Google Search Console CSV rows', () => {
+    const draft = createEmptyDraft({
+      id: 'article-csv-1',
+      title: 'Serverless SEO Guide',
+      slug: 'serverless-seo-guide',
+      keywords: ['serverless seo'],
+      publishedToBlogger: {
+        blogId: 'blog-1',
+        postId: 'post-99',
+        url: 'https://example.blogspot.com/2026/12/serverless-seo-guide.html',
+        status: 'LIVE',
+        publishedAt: '2026-12-10T00:00:00.000Z',
+      },
+    });
+
+    const novaCsv = [
+      'Section,Article,Slug,Views,Avg Read Time,Keyword,SERP Rank,Previous Rank,Last Checked',
+      'Article Performance,Serverless SEO Guide,serverless-seo-guide,420,3m 15s,,,,2026-12-15',
+      'Keyword Ranking,Serverless SEO Guide,serverless-seo-guide,,,serverless seo,4,11,2026-12-15',
+    ].join('\n');
+
+    const res1 = importBlogAnalyticsCsv(novaCsv, [draft]);
+    expect(res1.importedSnapshots).toBe(1);
+    expect(res1.importedKeywords).toBe(1);
+    expect(res1.skippedRows).toBe(0);
+
+    const gscCsv = [
+      'Query,Page,Clicks,Position,Date',
+      'edge seo,https://example.blogspot.com/2026/12/serverless-seo-guide.html,25,7.4,2026-12-16',
+    ].join('\n');
+
+    const res2 = importBlogAnalyticsCsv(gscCsv, [draft]);
+    expect(res2.importedSnapshots).toBe(1);
+    expect(res2.importedKeywords).toBe(1);
+
+    const summary = buildBlogDashboardSummary([draft], blogAnalyticsStore.get(), '30d');
+    expect(summary.totalViews).toBe(445);
+    expect(summary.keywordRows.find((k) => k.keyword === 'serverless seo')?.position).toBe(4);
+    expect(summary.keywordRows.find((k) => k.keyword === 'serverless seo')?.previousPosition).toBe(11);
+    expect(summary.keywordRows.find((k) => k.keyword === 'edge seo')?.position).toBe(7);
+
+    const invalid = importBlogAnalyticsCsv('Foo,Bar\n1,2', [draft]);
+    expect(invalid.importedSnapshots).toBe(0);
+    expect(invalid.importedKeywords).toBe(0);
+    expect(invalid.warnings[0]).toMatch(/Unrecognized CSV columns/i);
+  });
+
+  it('matches synced Blogger posts to drafts by postId, URL, or title', () => {
+    const byIdDraft = createEmptyDraft({
+      id: 'd-id',
+      title: 'Different Title',
+      publishedToBlogger: {
+        blogId: '1',
+        postId: 'p-1',
+        url: 'https://a.blogspot.com/one',
+        status: 'LIVE',
+        publishedAt: '2026-12-01T00:00:00.000Z',
+      },
+    });
+    const byUrlDraft = createEmptyDraft({
+      id: 'd-url',
+      title: 'Another Title',
+      publishedToBlogger: {
+        blogId: '1',
+        postId: 'old-id',
+        url: 'https://a.blogspot.com/two',
+        status: 'LIVE',
+        publishedAt: '2026-12-01T00:00:00.000Z',
+      },
+    });
+
+    const byTitleDraft = createEmptyDraft({ id: 'd-title', title: 'Exact Title Match' });
+
+    const matches = matchBloggerPostsToDrafts(
+      [
+        { id: 'p-1', title: 'Post One', url: 'https://other.example/1', status: 'LIVE', labels: [], repliesCount: 3 },
+        {
+          id: 'p-2',
+          title: 'Post Two',
+          url: 'https://a.blogspot.com/two',
+          status: 'LIVE',
+          labels: [],
+          repliesCount: 0,
+        },
+        {
+          id: 'p-3',
+          title: 'exact title match',
+          url: 'https://a.blogspot.com/3',
+          status: 'DRAFT',
+          labels: [],
+          repliesCount: 1,
+        },
+        {
+          id: 'p-4',
+          title: 'Unmatched Post',
+          url: 'https://a.blogspot.com/4',
+          status: 'LIVE',
+          labels: [],
+          repliesCount: 0,
+        },
+      ],
+      [byIdDraft, byUrlDraft, byTitleDraft],
+    );
+
+    expect(matches.map((m) => m.matchedDraftId)).toEqual(['d-id', 'd-url', 'd-title', null]);
   });
 });

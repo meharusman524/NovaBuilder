@@ -65,7 +65,7 @@ describe('BlogStudioModal UI & publishing flows', () => {
 
     // Switch to SERP & Social Preview tab
     fireEvent.click(screen.getByRole('button', { name: 'SERP & Social Preview' }));
-    expect(screen.getByText('Live Google Search Result Preview')).toBeTruthy();
+    expect(await screen.findByText('Live Google Search Result Preview')).toBeTruthy();
     expect(screen.getByText('OpenGraph Social Share Preview')).toBeTruthy();
     expect(screen.getByText(/https:\/\/yourblog\.com\/blog\/ai-code-editors-in-2026/)).toBeTruthy();
   });
@@ -167,7 +167,7 @@ describe('BlogStudioModal UI & publishing flows', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'WordPress & Blogger' }));
 
-    expect(screen.getByRole('button', { name: 'WordPress .xml' })).toBeTruthy();
+    expect(await screen.findByRole('button', { name: 'WordPress .xml' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Download Blogger .xml' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Copy Blogger Post HTML' })).toBeTruthy();
 
@@ -236,7 +236,7 @@ describe('BlogStudioModal UI & publishing flows', () => {
     });
   });
 
-  it('renders step-by-step WordPress & Blogger guide with images and lightbox zoom', () => {
+  it('renders step-by-step WordPress & Blogger guide with images and lightbox zoom', async () => {
     render(
       <MemoryRouter>
         <BlogStudioModal open={true} onClose={vi.fn()} initialTopic="Guide Verification Post" />
@@ -245,7 +245,7 @@ describe('BlogStudioModal UI & publishing flows', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'WordPress & Blogger' }));
 
-    expect(screen.getByText('Step-by-Step Publishing Guide (WordPress)')).toBeTruthy();
+    expect(await screen.findByText('Step-by-Step Publishing Guide (WordPress)')).toBeTruthy();
     expect(screen.getByRole('heading', { name: 'Create a WordPress Application Password' })).toBeTruthy();
     expect(screen.getByRole('heading', { name: 'Download & Import WordPress .xml File' })).toBeTruthy();
 
@@ -293,7 +293,7 @@ describe('BlogStudioModal UI & publishing flows', () => {
     const metricsScoreBtn = screen.getByRole('button', { name: /SEO \d+\/100/ });
     fireEvent.click(metricsScoreBtn);
 
-    expect(screen.getByRole('region', { name: 'SEO score summary' })).toBeTruthy();
+    expect(await screen.findByRole('region', { name: 'SEO score summary' })).toBeTruthy();
     expect(screen.getByRole('region', { name: 'SEO audit checklist' })).toBeTruthy();
     expect(screen.getByRole('region', { name: 'Keyword density analyzer' })).toBeTruthy();
 
@@ -328,7 +328,7 @@ describe('BlogStudioModal UI & publishing flows', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Dashboard' }));
 
-    expect(screen.getByRole('region', { name: 'Key performance metrics' })).toBeTruthy();
+    expect(await screen.findByRole('region', { name: 'Key performance metrics' })).toBeTruthy();
     expect(screen.getByRole('region', { name: 'Article performance table' })).toBeTruthy();
     expect(screen.getByRole('region', { name: 'Keyword rankings tracker' })).toBeTruthy();
 
@@ -481,7 +481,7 @@ describe('BlogStudioModal UI & publishing flows', () => {
     fireEvent.click(screen.getByRole('button', { name: 'WordPress & Blogger' }));
 
     // Clicking Upload without Blog ID fails client-side validation before POSTing /api/blog/publish-blogger
-    fireEvent.click(screen.getByRole('button', { name: 'Upload to Blogger' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Upload to Blogger' }));
 
     const blogIdAlert = await screen.findByRole('alert');
     expect(blogIdAlert.textContent).toMatch(/Blogger Blog ID/i);
@@ -612,5 +612,50 @@ describe('BlogStudioModal UI & publishing flows', () => {
       document.cookie = 'selectedModel=; expires=Thu, 01 Jan 1970 00:00:00 GMT';
       document.cookie = 'apiKeys=; expires=Thu, 01 Jan 1970 00:00:00 GMT';
     }
+  });
+
+  it('renders the Blog Studio image engine status badge and verifies 127.0.0.1:7865 status on click', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const urlStr = String(input);
+
+      if (urlStr === '/api/blog/images') {
+        return {
+          ok: true,
+          json: async () => ({
+            status: 'ready',
+            engineReady: true,
+            endpoint: 'http://127.0.0.1:7865',
+            checkedPath: '/sdapi/v1/sd-models',
+          }),
+        } as Response;
+      }
+
+      return { ok: true, json: async () => ({}) } as Response;
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <MemoryRouter>
+        <BlogStudioModal open={true} onClose={vi.fn()} initialTopic="Status Badge Test" />
+      </MemoryRouter>,
+    );
+
+    const statusBadge = screen.getByRole('button', { name: 'Local image engine status' });
+    expect(statusBadge.textContent).toContain('Image Engine: Offline Canvas');
+
+    fireEvent.click(statusBadge);
+
+    await waitFor(() => {
+      expect(statusBadge.textContent).toContain('Image Engine: Local AI Ready');
+      expect(screen.getByText('Local Engine Ready')).toBeTruthy();
+    });
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/blog/images',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ action: 'status' }),
+      }),
+    );
   });
 });

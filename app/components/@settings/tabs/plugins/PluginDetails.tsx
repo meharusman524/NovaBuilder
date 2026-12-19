@@ -1,6 +1,6 @@
 import { Blocks, ChevronLeft, Download, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
 import { buttonClass, CategoryPill, ErrorMessage, inputClass, primaryButtonClass } from './plugin-ui';
-import { getPluginToolName } from '~/lib/plugins/adapters';
+import { getPluginToolName, PLUGIN_TOOL_DESCRIPTIONS } from '~/lib/plugins/adapters';
 import type { InstalledPlugin, PluginLog } from '~/lib/plugins/database';
 import type { PluginManifest } from '~/lib/plugins/schema';
 import { classNames } from '~/utils/classNames';
@@ -115,10 +115,25 @@ export function PluginDetails({
               <CategoryPill>{manifest.category}</CategoryPill>
               <CategoryPill>{manifest.license}</CategoryPill>
             </div>
+            <div className="space-y-2 border-t border-bolt-elements-borderColor pt-3">
+              <h4 className="text-xs font-semibold uppercase tracking-wide text-bolt-elements-textTertiary">
+                Included AI Chat tools
+              </h4>
+              <ul className="space-y-1.5 text-sm text-bolt-elements-textSecondary">
+                {manifest.tools.map((tool) => (
+                  <li key={tool}>
+                    <span className="font-medium capitalize text-bolt-elements-textPrimary">
+                      {tool.replace('-', ' ')}
+                    </span>{' '}
+                    — {PLUGIN_TOOL_DESCRIPTIONS[tool]}
+                  </li>
+                ))}
+              </ul>
+            </div>
             {installed && (
               <p className="text-xs text-bolt-elements-textTertiary">
                 {installed.source === 'marketplace'
-                  ? `Marketplace · commit ${installed.sourceCommit?.slice(0, 8)}`
+                  ? 'NovaBuilder Official Catalog'
                   : 'Imported local package · source not verified'}
               </p>
             )}

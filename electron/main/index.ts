@@ -9,6 +9,7 @@ import { setupAutoUpdater } from './utils/auto-update';
 import { isDev, DEFAULT_PORT } from './utils/constants';
 import { initCookies } from './utils/cookie';
 import { registerHttpProtocol } from './utils/http-protocol';
+import { setupImageEngine } from './utils/imageEngine';
 import { reloadOnChange } from './utils/reload';
 import { loadServerBuild } from './utils/serve';
 import { initViteServer, viteServer } from './utils/vite-server';
@@ -69,7 +70,7 @@ keys.forEach((key) => console.log(`${key}:`, app.getPath(key)));
 console.log('start whenReady');
 
 declare global {
-  // eslint-disable-next-line no-var, @typescript-eslint/naming-convention
+  // eslint-disable-next-line @typescript-eslint/naming-convention
   var __electron__: typeof electron;
 }
 
@@ -131,7 +132,10 @@ declare global {
 
     return win;
   })
-  .then((win) => setupMenu(win));
+  .then((win) => {
+    setupImageEngine(win);
+    return setupMenu(win);
+  });
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {

@@ -1,0 +1,622 @@
+import { Calendar, Check, Download, ExternalLink, FileCode2, Link2, Loader2, Rocket, Search } from 'lucide-react';
+import React, { Suspense, lazy } from 'react';
+import { toast } from 'react-toastify';
+import type { GuidePlatform } from '~/components/blog/PublishGuideSection';
+import { saveBloggerSitePrefs, saveWordPressSitePrefs } from '~/lib/blog/blogDraftStore';
+import type { BlogArticleDraft } from '~/types/blog';
+
+const LazyPublishGuideSection = lazy(() =>
+  import('~/components/blog/PublishGuideSection').then((mod) => ({ default: mod.PublishGuideSection })),
+);
+
+export interface BlogExternalPublishTabProps {
+  activeDraft: BlogArticleDraft;
+  isUploadedCover: boolean;
+  copiedFormat: 'md' | 'html' | 'blogger-html' | null;
+  onCopy: (format: 'md' | 'html' | 'blogger-html') => void;
+  guidePlatform: GuidePlatform;
+  setGuidePlatform: (platform: GuidePlatform) => void;
+  guideSectionRef: React.RefObject<HTMLDivElement | null>;
+
+  // WordPress
+  wpSiteUrl: string;
+  setWpSiteUrl: (val: string) => void;
+  wpUsername: string;
+  setWpUsername: (val: string) => void;
+  wpAppPassword: string;
+  setWpAppPassword: (val: string) => void;
+  wpStatus: 'draft' | 'publish';
+  setWpStatus: (val: 'draft' | 'publish') => void;
+  wpBusy: boolean;
+  wpError: string | null;
+  wpPublishedLink: string | null;
+  onDownloadWordPressXml: () => void;
+  onPublishWordPress: () => void;
+
+  // Blogger
+  bloggerBlogId: string;
+  setBloggerBlogId: (val: string) => void;
+  bloggerBlogName: string;
+  setBloggerBlogName: (val: string) => void;
+  bloggerLookupUrl: string;
+  setBloggerLookupUrl: (val: string) => void;
+  bloggerToken: string;
+  setBloggerToken: (val: string) => void;
+  bloggerApiKey: string;
+  setBloggerApiKey: (val: string) => void;
+  bloggerLabelsInput: string;
+  setBloggerLabelsInput: (val: string) => void;
+  bloggerOAuthConfigured: boolean;
+  bloggerOAuthConnected: boolean;
+  bloggerHasRefreshToken: boolean;
+  bloggerOAuthBlogs: Array<{ id: string; name: string; url: string }>;
+  bloggerOAuthBusy: boolean;
+  bloggerLookupBusy: boolean;
+  bloggerPublishMode: 'draft' | 'publish' | 'schedule';
+  setBloggerPublishMode: (val: 'draft' | 'publish' | 'schedule') => void;
+  bloggerScheduledAt: string;
+  setBloggerScheduledAt: (val: string) => void;
+  bloggerIncludeCover: boolean;
+  setBloggerIncludeCover: (val: boolean) => void;
+  bloggerPostAction: 'create' | 'update';
+  setBloggerPostAction: (val: 'create' | 'update') => void;
+  bloggerBusy: boolean;
+  bloggerError: string | null;
+  bloggerPublishedUrl: string | null;
+  onDownloadBloggerXml: () => void;
+  onConnectBloggerOAuth: () => void;
+  onDisconnectBloggerOAuth: () => void;
+  onLookupBloggerByUrl: () => void;
+  onPublishBlogger: () => void;
+}
+
+export function BlogExternalPublishTab({
+  activeDraft,
+  isUploadedCover,
+  copiedFormat,
+  onCopy,
+  guidePlatform,
+  setGuidePlatform,
+  guideSectionRef,
+  wpSiteUrl,
+  setWpSiteUrl,
+  wpUsername,
+  setWpUsername,
+  wpAppPassword,
+  setWpAppPassword,
+  wpStatus,
+  setWpStatus,
+  wpBusy,
+  wpError,
+  wpPublishedLink,
+  onDownloadWordPressXml,
+  onPublishWordPress,
+  bloggerBlogId,
+  setBloggerBlogId,
+  bloggerBlogName,
+  setBloggerBlogName,
+  bloggerLookupUrl,
+  setBloggerLookupUrl,
+  bloggerToken,
+  setBloggerToken,
+  bloggerApiKey,
+  setBloggerApiKey,
+  bloggerLabelsInput,
+  setBloggerLabelsInput,
+  bloggerOAuthConfigured,
+  bloggerOAuthConnected,
+  bloggerHasRefreshToken,
+  bloggerOAuthBlogs,
+  bloggerOAuthBusy,
+  bloggerLookupBusy,
+  bloggerPublishMode,
+  setBloggerPublishMode,
+  bloggerScheduledAt,
+  setBloggerScheduledAt,
+  bloggerIncludeCover,
+  setBloggerIncludeCover,
+  bloggerPostAction,
+  setBloggerPostAction,
+  bloggerBusy,
+  bloggerError,
+  bloggerPublishedUrl,
+  onDownloadBloggerXml,
+  onConnectBloggerOAuth,
+  onDisconnectBloggerOAuth,
+  onLookupBloggerByUrl,
+  onPublishBlogger,
+}: BlogExternalPublishTabProps) {
+  return (
+    <div className="flex-1 overflow-y-auto modern-scrollbar p-5 space-y-6">
+      {isUploadedCover && (
+        <div className="rounded-xl border border-amber-500/35 bg-amber-950/25 px-4 py-2.5 text-xs text-amber-200">
+          Your custom uploaded cover image embeds cleanly into NovaBuilder Blog Sites and HTML exports. For WordPress
+          and Blogger external publishing, switch Cover Image URL in the left rail to a public https:// image URL if you
+          want it embedded remotely.
+        </div>
+      )}
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
+        <section className="rounded-2xl border border-white/[0.08] bg-[#130F28] p-5 space-y-4">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-white">Publish to WordPress</h3>
+              <p className="text-xs text-gray-400 mt-0.5">
+                Upload directly via WordPress REST API (Application Password) or download a WXR import file.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setGuidePlatform('wordpress');
+                  guideSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }}
+                style={{ backgroundColor: 'transparent' }}
+                className="text-xs text-purple-300 hover:text-purple-200 underline-offset-2 hover:underline whitespace-nowrap cursor-pointer"
+              >
+                Step Guide
+              </button>
+              <button
+                type="button"
+                onClick={onDownloadWordPressXml}
+                style={{ backgroundColor: '#1A1630' }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] px-2.5 py-1.5 text-xs text-purple-200 hover:border-purple-400/45 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Download size={13} />
+                <span>WordPress .xml</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-3">
+            <div>
+              <label htmlFor="wp-site-url" className="block text-xs font-medium text-gray-300 mb-1">
+                WordPress Site URL
+              </label>
+              <input
+                id="wp-site-url"
+                type="url"
+                value={wpSiteUrl}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setWpSiteUrl(val);
+                  saveWordPressSitePrefs({ siteUrl: val, username: wpUsername });
+                }}
+                placeholder="https://yourwordpresssite.com"
+                className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-2 text-xs text-white placeholder-gray-500 focus:border-purple-500/60 focus:outline-none"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div>
+                <label htmlFor="wp-username" className="block text-xs font-medium text-gray-300 mb-1">
+                  WordPress Username
+                </label>
+                <input
+                  id="wp-username"
+                  type="text"
+                  value={wpUsername}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setWpUsername(val);
+                    saveWordPressSitePrefs({ siteUrl: wpSiteUrl, username: val });
+                  }}
+                  placeholder="admin"
+                  className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-2 text-xs text-white placeholder-gray-500 focus:border-purple-500/60 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label htmlFor="wp-app-password" className="block text-xs font-medium text-gray-300 mb-1">
+                  Application Password
+                </label>
+                <input
+                  id="wp-app-password"
+                  type="password"
+                  autoComplete="off"
+                  value={wpAppPassword}
+                  onChange={(e) => setWpAppPassword(e.target.value)}
+                  placeholder="xxxx xxxx xxxx xxxx"
+                  className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-2 text-xs text-white placeholder-gray-500 focus:border-purple-500/60 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <select
+                aria-label="WordPress publish status"
+                value={wpStatus}
+                onChange={(e) => setWpStatus(e.target.value === 'publish' ? 'publish' : 'draft')}
+                className="rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-2 text-xs text-gray-100 focus:border-purple-500/60 focus:outline-none"
+              >
+                <option value="draft" className="bg-[#130F28] text-gray-100">
+                  Save as WordPress Draft
+                </option>
+                <option value="publish" className="bg-[#130F28] text-gray-100">
+                  Publish Live on WordPress
+                </option>
+              </select>
+
+              <button
+                type="button"
+                disabled={wpBusy}
+                onClick={onPublishWordPress}
+                style={{ background: 'linear-gradient(90deg, #6D28D9 0%, #7C3AED 100%)' }}
+                className="inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold text-white hover:opacity-95 disabled:opacity-60 whitespace-nowrap cursor-pointer"
+              >
+                {wpBusy ? <Loader2 size={13} className="animate-spin" /> : <Rocket size={13} />}
+                <span>{wpBusy ? 'Uploading...' : 'Upload to WordPress'}</span>
+              </button>
+            </div>
+
+            {wpError && (
+              <p
+                role="alert"
+                className="rounded-lg border border-rose-500/35 bg-rose-950/30 p-2.5 text-xs text-rose-200"
+              >
+                {wpError}
+              </p>
+            )}
+
+            {wpPublishedLink && (
+              <div className="rounded-lg border border-emerald-500/35 bg-emerald-950/30 p-2.5 text-xs text-emerald-200 flex items-center justify-between gap-2">
+                <span className="truncate">Uploaded to WordPress: {wpPublishedLink}</span>
+              </div>
+            )}
+
+            <p className="text-[11px] text-gray-400">
+              No Application Password? Click <span className="text-gray-200">WordPress .xml</span> above and upload in
+              WordPress Dashboard → Tools → Import → WordPress.
+            </p>
+          </div>
+        </section>
+
+        <section className="rounded-2xl border border-white/[0.08] bg-[#130F28] p-5 space-y-4">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-white">Upload to Blogger</h3>
+              <p className="text-xs text-gray-400 mt-0.5">
+                Import instantly with a Blogger Atom XML file, copy HTML into Blogger editor, or push via Blogger API
+                v3.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setGuidePlatform('blogger');
+                guideSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+              }}
+              style={{ backgroundColor: 'transparent' }}
+              className="text-xs text-purple-300 hover:text-purple-200 underline-offset-2 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Step Guide
+            </button>
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={onDownloadBloggerXml}
+              style={{ backgroundColor: '#1A1630' }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-purple-400/35 px-3 py-2 text-xs font-semibold text-purple-100 hover:bg-purple-600/30 whitespace-nowrap cursor-pointer"
+            >
+              <Download size={13} />
+              <span>Download Blogger .xml</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onCopy('blogger-html')}
+              style={{ backgroundColor: '#1A1630' }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] px-3 py-2 text-xs font-medium text-gray-200 hover:border-purple-400/45 whitespace-nowrap cursor-pointer"
+            >
+              {copiedFormat === 'blogger-html' ? (
+                <Check size={13} className="text-emerald-400" />
+              ) : (
+                <FileCode2 size={13} />
+              )}
+              <span>Copy Blogger Post HTML</span>
+            </button>
+          </div>
+
+          <div className="border-t border-white/[0.08] pt-3 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-medium text-gray-200">
+                Direct Blogger API v3 Posting Credentials &amp; Options
+              </p>
+
+              {bloggerOAuthConnected ? (
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] font-semibold text-emerald-300">
+                    Google Blogger Connected
+                    {bloggerHasRefreshToken ? ' · Auto-Refresh Active' : ''}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={bloggerOAuthBusy}
+                    onClick={onDisconnectBloggerOAuth}
+                    style={{ backgroundColor: '#1A1630' }}
+                    className="rounded-md border border-white/[0.12] px-2 py-1 text-[11px] text-gray-300 hover:border-rose-400/40 hover:text-rose-200 cursor-pointer"
+                  >
+                    Disconnect
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={bloggerOAuthBusy}
+                  onClick={onConnectBloggerOAuth}
+                  style={{ backgroundColor: '#1A1630' }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-purple-400/40 px-2.5 py-1 text-[11px] font-semibold text-purple-200 hover:bg-purple-600/20 disabled:opacity-60 cursor-pointer"
+                >
+                  {bloggerOAuthBusy ? <Loader2 size={11} className="animate-spin" /> : <Link2 size={11} />}
+                  <span>{bloggerOAuthConfigured ? 'Connect Google Blogger' : 'Connect Google Blogger (OAuth)'}</span>
+                </button>
+              )}
+            </div>
+
+            {bloggerOAuthConnected && bloggerOAuthBlogs.length > 0 && (
+              <div>
+                <label htmlFor="blogger-site-select" className="block text-xs font-medium text-gray-300 mb-1">
+                  Select &amp; Save Your Blogger Site
+                </label>
+                <select
+                  id="blogger-site-select"
+                  value={bloggerBlogId}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    const chosen = bloggerOAuthBlogs.find((b) => b.id === nextId);
+                    setBloggerBlogId(nextId);
+                    setBloggerBlogName(chosen?.name || '');
+                    setBloggerLookupUrl(chosen?.url || '');
+                    saveBloggerSitePrefs({
+                      blogId: nextId,
+                      blogName: chosen?.name,
+                      blogUrl: chosen?.url,
+                    });
+                  }}
+                  className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-2 text-xs text-white focus:border-purple-500/60 focus:outline-none"
+                >
+                  {bloggerOAuthBlogs.map((blog) => (
+                    <option key={blog.id} value={blog.id} className="bg-[#130F28] text-white">
+                      {blog.name} ({blog.url || blog.id})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <div className="space-y-3">
+              <div>
+                <label htmlFor="blogger-lookup-url" className="block text-xs font-medium text-gray-300 mb-1">
+                  Find Site by Public Blog URL
+                </label>
+                <div className="flex gap-1.5">
+                  <input
+                    id="blogger-lookup-url"
+                    type="url"
+                    value={bloggerLookupUrl}
+                    onChange={(e) => setBloggerLookupUrl(e.target.value)}
+                    placeholder="https://yourblog.blogspot.com"
+                    className="flex-1 rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-2 text-xs text-white placeholder-gray-500 focus:border-purple-500/60 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={bloggerLookupBusy}
+                    onClick={onLookupBloggerByUrl}
+                    style={{ backgroundColor: '#1A1630' }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-white/[0.1] px-3 py-2 text-xs font-medium text-purple-200 hover:border-purple-400/45 whitespace-nowrap cursor-pointer disabled:opacity-60"
+                  >
+                    {bloggerLookupBusy ? <Loader2 size={12} className="animate-spin" /> : <Search size={12} />}
+                    <span>Find Blog ID</span>
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="blogger-blog-id" className="block text-xs font-medium text-gray-300 mb-1">
+                  Blogger Blog ID {bloggerBlogName ? `(${bloggerBlogName})` : '(auto-saved)'}
+                </label>
+                <input
+                  id="blogger-blog-id"
+                  type="text"
+                  value={bloggerBlogId}
+                  onChange={(e) => setBloggerBlogId(e.target.value)}
+                  placeholder="e.g. 239995328102"
+                  className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-2 text-xs text-white placeholder-gray-500 focus:border-purple-500/60 focus:outline-none font-mono"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="blogger-labels-input" className="block text-xs font-medium text-gray-300 mb-1">
+                  Post Labels / Tags
+                </label>
+                <input
+                  id="blogger-labels-input"
+                  type="text"
+                  value={bloggerLabelsInput}
+                  onChange={(e) => setBloggerLabelsInput(e.target.value)}
+                  placeholder="Comma-separated labels (defaults to Category & Keywords)"
+                  className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-2 text-xs text-white placeholder-gray-500 focus:border-purple-500/60 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label htmlFor="blogger-token" className="block text-xs font-medium text-gray-300">
+                    Google OAuth Access Token {bloggerOAuthConnected ? '(optional — using OAuth)' : ''}
+                  </label>
+                  <a
+                    href="https://developers.google.com/oauthplayground"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-purple-300 hover:text-purple-200 underline-offset-2 hover:underline whitespace-nowrap shrink-0"
+                  >
+                    <span>Get Google OAuth Access Token</span>
+                    <ExternalLink size={11} />
+                  </a>
+                </div>
+                <input
+                  id="blogger-token"
+                  type="password"
+                  autoComplete="off"
+                  value={bloggerToken}
+                  onChange={(e) => setBloggerToken(e.target.value)}
+                  placeholder="ya29.a0..."
+                  className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-2 text-xs text-white placeholder-gray-500 focus:border-purple-500/60 focus:outline-none font-mono"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="blogger-api-key" className="block text-xs font-medium text-gray-300 mb-1">
+                  Google Blogger API Key (Console Credentials)
+                </label>
+                <input
+                  id="blogger-api-key"
+                  type="password"
+                  autoComplete="off"
+                  value={bloggerApiKey}
+                  onChange={(e) => setBloggerApiKey(e.target.value)}
+                  placeholder="AIzaSy..."
+                  className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-2 text-xs text-white placeholder-gray-500 focus:border-purple-500/60 focus:outline-none font-mono"
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  saveBloggerSitePrefs({
+                    blogId: bloggerBlogId,
+                    blogName: bloggerBlogName,
+                    blogUrl: bloggerLookupUrl.trim() || undefined,
+                  });
+                  toast.success('Blogger site selection saved (tokens stay in session memory only).');
+                }}
+                style={{ backgroundColor: '#1A1630' }}
+                className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-purple-400/40 px-3 py-2 text-xs font-semibold text-purple-200 hover:bg-purple-600/20 cursor-pointer"
+              >
+                Save Site Selection
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 text-xs text-gray-300">
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={bloggerIncludeCover}
+                  onChange={(e) => setBloggerIncludeCover(e.target.checked)}
+                  className="rounded border-white/20 bg-[#0B0918] text-purple-600 focus:ring-purple-500"
+                />
+                <span>Include Cover Image in Post</span>
+              </label>
+
+              {activeDraft.publishedToBlogger?.postId &&
+                activeDraft.publishedToBlogger.blogId === bloggerBlogId.trim() && (
+                  <select
+                    aria-label="Blogger post action"
+                    value={bloggerPostAction}
+                    onChange={(e) => setBloggerPostAction(e.target.value === 'create' ? 'create' : 'update')}
+                    className="rounded-lg border border-white/[0.1] bg-[#0B0918] px-2.5 py-1.5 text-xs text-purple-200 focus:border-purple-500/60 focus:outline-none"
+                  >
+                    <option value="update" className="bg-[#130F28] text-white">
+                      Update Existing Post (#{activeDraft.publishedToBlogger.postId.slice(-6)})
+                    </option>
+                    <option value="create" className="bg-[#130F28] text-white">
+                      Create as New Post
+                    </option>
+                  </select>
+                )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="Blogger publish status"
+                  value={bloggerPublishMode}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setBloggerPublishMode(next === 'publish' || next === 'schedule' ? next : 'draft');
+                  }}
+                  className="rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-2 text-xs text-gray-100 focus:border-purple-500/60 focus:outline-none"
+                >
+                  <option value="draft" className="bg-[#130F28] text-gray-100">
+                    Save as Blogger Draft
+                  </option>
+                  <option value="publish" className="bg-[#130F28] text-gray-100">
+                    Publish Live on Blogger
+                  </option>
+                  <option value="schedule" className="bg-[#130F28] text-gray-100">
+                    Schedule Publish Date &amp; Time
+                  </option>
+                </select>
+
+                {bloggerPublishMode === 'schedule' && (
+                  <div className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#0B0918] px-2.5 py-1.5">
+                    <Calendar size={12} className="text-purple-300 shrink-0" />
+                    <input
+                      type="datetime-local"
+                      aria-label="Schedule publish date and time"
+                      value={bloggerScheduledAt}
+                      onChange={(e) => setBloggerScheduledAt(e.target.value)}
+                      className="bg-transparent text-xs text-gray-100 focus:outline-none"
+                    />
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="button"
+                disabled={bloggerBusy}
+                onClick={onPublishBlogger}
+                style={{ background: 'linear-gradient(90deg, #6D28D9 0%, #7C3AED 100%)' }}
+                className="inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold text-white hover:opacity-95 disabled:opacity-60 whitespace-nowrap cursor-pointer"
+              >
+                {bloggerBusy ? <Loader2 size={13} className="animate-spin" /> : <Rocket size={13} />}
+                <span>
+                  {bloggerBusy
+                    ? 'Uploading...'
+                    : bloggerPostAction === 'update' && activeDraft.publishedToBlogger?.blogId === bloggerBlogId.trim()
+                      ? 'Update on Blogger'
+                      : 'Upload to Blogger'}
+                </span>
+              </button>
+            </div>
+
+            {bloggerError && (
+              <p
+                role="alert"
+                className="rounded-lg border border-rose-500/35 bg-rose-950/30 p-2.5 text-xs text-rose-200"
+              >
+                {bloggerError}
+              </p>
+            )}
+
+            {bloggerPublishedUrl && (
+              <div className="rounded-lg border border-emerald-500/35 bg-emerald-950/30 p-2.5 text-xs text-emerald-200 truncate">
+                Uploaded to Blogger: {bloggerPublishedUrl}
+              </div>
+            )}
+
+            <p className="text-[11px] text-gray-400">
+              Quickest offline method: click <span className="text-gray-200">Download Blogger .xml</span> and import it
+              under Blogger Settings → Manage blog → Import content.
+            </p>
+          </div>
+        </section>
+      </div>
+
+      <div ref={guideSectionRef}>
+        <Suspense
+          fallback={
+            <div className="rounded-2xl border border-white/[0.08] bg-[#130F28] px-5 py-6 text-xs text-gray-400">
+              Loading publishing guide…
+            </div>
+          }
+        >
+          <LazyPublishGuideSection activePlatform={guidePlatform} onPlatformChange={setGuidePlatform} />
+        </Suspense>
+      </div>
+    </div>
+  );
+}
+
+export default BlogExternalPublishTab;

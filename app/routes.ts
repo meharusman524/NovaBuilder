@@ -25,6 +25,8 @@ export default [
   { file: 'routes/api.blog.blogger-oauth.status.ts', path: '/api/blog/blogger-oauth/status' },
   { file: 'routes/api.blog.blogger-oauth.disconnect.ts', path: '/api/blog/blogger-oauth/disconnect' },
   { file: 'routes/api.blog.blogger-lookup.ts', path: '/api/blog/blogger-lookup' },
+  { file: 'routes/api.blog.blogger-stats.ts', path: '/api/blog/blogger-stats' },
+  { file: 'routes/api.blog.images.ts', path: '/api/blog/images' },
   { file: 'routes/api.blog.publish-blogger.ts', path: '/api/blog/publish-blogger' },
   { file: 'routes/api.blog.publish-wordpress.ts', path: '/api/blog/publish-wordpress' },
   { file: 'routes/api.bug-report.ts', path: '/api/bug-report' },

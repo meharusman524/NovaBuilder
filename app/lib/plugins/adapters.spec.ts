@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { executeTextUtility, getPluginToolName, getPluginTools } from './adapters';
+import { executePluginTool, executeTextUtility, getPluginToolName, getPluginTools } from './adapters';
 
 const plugin = {
   id: 'novabuilder.text-utilities',
@@ -42,5 +42,47 @@ describe('reviewed text utility plugin adapter', () => {
       text: 'b\na',
     });
     expect(() => executeTextUtility('count', { text: 'x', unexpected: true })).toThrow();
+  });
+
+  it('executes NovaBuilder SEO, data formatter, and dev toolkit plugin tools deterministically', () => {
+    expect(executePluginTool('slugify', { text: 'Hello, NovaBuilder 2026!' })).toEqual({
+      slug: 'hello-novabuilder-2026',
+    });
+
+    const meta = executePluginTool('meta-check', {
+      title: 'Edge Caching Guide for Modern Web Apps',
+      description:
+        'Learn how global edge caching improves performance, cuts latency, and scales modern web apps reliably across regions.',
+      keyword: 'edge caching',
+    });
+    expect(meta).toMatchObject({ titleOk: true, keywordInTitle: true, keywordInDescription: true });
+
+    expect(executePluginTool('json-format', { text: '{"b":1,"a":2}', mode: 'minify' })).toEqual({
+      valid: true,
+      mode: 'minify',
+      text: '{"b":1,"a":2}',
+    });
+
+    expect(executePluginTool('csv-parse', { text: 'name,role\nAli,"Lead, Dev"' })).toEqual({
+      headers: ['name', 'role'],
+      rowCount: 1,
+      truncated: false,
+      rows: [{ name: 'Ali', role: 'Lead, Dev' }],
+    });
+
+    expect(executePluginTool('regex-test', { pattern: 'v(\\d+)', flags: 'g', text: 'v1 and v2' })).toMatchObject({
+      matched: true,
+      count: 2,
+    });
+
+    const encoded = executePluginTool('encode', { text: 'Nova Builder', format: 'base64-encode' }) as { text: string };
+    expect(executePluginTool('encode', { text: encoded.text, format: 'base64-decode' })).toEqual({
+      text: 'Nova Builder',
+      format: 'base64-decode',
+    });
+    expect(executePluginTool('encode', { text: 'a b&c', format: 'url-encode' })).toEqual({
+      text: 'a%20b%26c',
+      format: 'url-encode',
+    });
   });
 });

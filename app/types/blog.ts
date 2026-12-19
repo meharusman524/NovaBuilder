@@ -103,3 +103,34 @@ export interface BlogArticleAnalyticsRecord {
   updatedAt: string;
   isSimulated?: boolean;
 }
+
+export interface BloggerSyncedPostSummary {
+  id: string;
+  title: string;
+  url: string;
+  status: string;
+  published?: string;
+  updated?: string;
+  labels: string[];
+  commentCount: number;
+}
+
+export interface BloggerSyncedBlogStats {
+  blog: {
+    id: string;
+    name: string;
+    url: string;
+    totalPosts: number;
+    totalPages: number;
+    updated?: string;
+  };
+  posts: BloggerSyncedPostSummary[];
+  syncedAt: string;
+}
+
+export interface BlogCsvImportResult {
+  importedSnapshots: number;
+  importedKeywords: number;
+  skippedRows: number;
+  warnings: string[];
+}

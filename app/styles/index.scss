@@ -37,6 +37,26 @@ button {
   appearance: none;
 }
 
+:root[data-theme='dark'] {
+  color-scheme: dark;
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+}
+
+:root[data-theme='dark'] select,
+:root[data-theme='dark'] select option {
+  background-color: var(--bolt-elements-bg-depth-2);
+  color: var(--bolt-elements-textPrimary);
+}
+
+:root[data-theme='light'] select,
+:root[data-theme='light'] select option {
+  background-color: var(--bolt-elements-bg-depth-1);
+  color: var(--bolt-elements-textPrimary);
+}
+
 code,
 pre,
 kbd,

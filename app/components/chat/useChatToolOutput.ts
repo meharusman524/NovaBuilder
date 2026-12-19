@@ -10,7 +10,7 @@ import {
   isToolCallPart,
 } from '~/lib/persistence/messageMigration';
 import { chatId } from '~/lib/persistence/useChatHistory';
-import { executeTextUtility, getPluginToolName, isSupportedAdapter } from '~/lib/plugins/adapters';
+import { executePluginTool, getPluginToolName, isSupportedAdapter } from '~/lib/plugins/adapters';
 import { pluginDatabase } from '~/lib/plugins/database';
 import { pluginManifestSchema } from '~/lib/plugins/schema';
 import { PROJECT_TOOL_NAMES } from '~/lib/runtime/projectMcp.tools';
@@ -107,7 +107,7 @@ export function useChatToolOutput(
                 continue;
               }
 
-              const result = executeTextUtility(toolId, input);
+              const result = executePluginTool(toolId, input);
               addToolOutput({ tool, toolCallId, output: result });
 
               return;

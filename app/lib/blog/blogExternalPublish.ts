@@ -142,6 +142,20 @@ export function compileDraftToExternalPostHtml(draft: BlogArticleDraft, includeC
       parts.push(`<h2>${renderInlineMarkdown(section.heading.trim())}</h2>`);
     }
 
+    const safeSectionImage = section.imageUrl ? toSafeHttpUrl(section.imageUrl) : '';
+
+    if (safeSectionImage) {
+      const altText = section.imageCaption?.trim() || section.heading.trim() || draft.title || 'Article illustration';
+
+      const captionHtml = section.imageCaption?.trim()
+        ? `<figcaption style="font-size:0.875em;color:#64748b;margin-top:6px;">${escapeHtml(section.imageCaption.trim())}</figcaption>`
+        : '';
+
+      parts.push(
+        `<figure style="margin:18px 0;"><img src="${escapeHtml(safeSectionImage)}" alt="${escapeHtml(altText)}" style="max-width:100%;height:auto;border-radius:8px;display:block;" />${captionHtml}</figure>`,
+      );
+    }
+
     if (section.body.trim()) {
       parts.push(renderSectionBodyHtml(section.body));
     }

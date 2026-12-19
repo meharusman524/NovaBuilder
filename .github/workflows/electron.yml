@@ -24,7 +24,8 @@ permissions:
 jobs:
   build:
     runs-on: ${{ matrix.os }}
-    
+    timeout-minutes: 30
+
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest] # Use unsigned macOS builds for now
@@ -36,22 +37,25 @@ jobs:
         uses: actions/checkout@v4
         with:
           clean: true
+          fetch-depth: 1
 
       - name: Install Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
 
       - name: Install pnpm
-        uses: pnpm/action-setup@v5
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
 
       - name: Get pnpm store directory
         shell: bash
         run: |
-          echo "STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_ENV
+          echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_ENV"
 
       - name: Setup pnpm cache
-        uses: actions/cache@v6
+        uses: actions/cache@v4
         with:
           path: ${{ env.STORE_PATH }}
           key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml', '**/package.json') }}
@@ -109,12 +113,13 @@ jobs:
             Linux) pattern='dist/*.AppImage' ;;
           esac
           if ! compgen -G "$pattern" > /dev/null; then
-            echo "No desktop artifact found matching $pattern"
+            echo "::error::No desktop artifact found matching $pattern"
+            ls -la dist || true
             exit 1
           fi
 
       - name: Upload desktop artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ matrix.os }}
           path: |

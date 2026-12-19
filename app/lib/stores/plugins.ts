@@ -6,6 +6,7 @@ import {
   type InstalledPluginVersion,
   type PluginLog,
 } from '~/lib/plugins/database';
+import { isExcludedPluginId } from '~/lib/plugins/marketplace';
 import { pluginManifestSchema } from '~/lib/plugins/schema';
 
 type PluginStore = {
@@ -82,11 +83,20 @@ export const usePluginStore = create<PluginStore>((set, get) => ({
 
     try {
       const records = await pluginDatabase.getAll();
+      const valid: InstalledPlugin[] = [];
 
-      const valid = records.flatMap((record) => {
+      for (const record of records) {
+        if (isExcludedPluginId(record.id)) {
+          await pluginDatabase.remove(record.id).catch(() => undefined);
+          continue;
+        }
+
         const checked = validateInstalled(record);
-        return checked ? [checked] : [];
-      });
+
+        if (checked) {
+          valid.push(checked);
+        }
+      }
 
       set({ plugins: valid, initialized: true, error: null });
     } catch (error) {
@@ -95,11 +105,20 @@ export const usePluginStore = create<PluginStore>((set, get) => ({
   },
   refresh: async () => {
     const records = await pluginDatabase.getAll();
+    const valid: InstalledPlugin[] = [];
 
-    const valid = records.flatMap((record) => {
+    for (const record of records) {
+      if (isExcludedPluginId(record.id)) {
+        await pluginDatabase.remove(record.id).catch(() => undefined);
+        continue;
+      }
+
       const checked = validateInstalled(record);
-      return checked ? [checked] : [];
-    });
+
+      if (checked) {
+        valid.push(checked);
+      }
+    }
 
     set({ plugins: valid, error: null });
   },
@@ -108,6 +127,10 @@ export const usePluginStore = create<PluginStore>((set, get) => ({
 
     try {
       const manifest = pluginManifestSchema.parse(input.manifest);
+
+      if (isExcludedPluginId(manifest.id)) {
+        throw new Error('This demo plugin has been removed from NovaBuilder.');
+      }
 
       if (!isSupportedAdapter(manifest)) {
         throw new Error('This plugin requires an adapter that is not supported by this version of NovaBuilder.');

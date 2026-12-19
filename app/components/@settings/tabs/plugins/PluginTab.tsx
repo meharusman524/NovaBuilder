@@ -1,4 +1,4 @@
-import { Blocks, ExternalLink, LoaderCircle, Plus, RefreshCw, Search, Upload } from 'lucide-react';
+import { Blocks, LoaderCircle, Plus, RefreshCw, Search, Upload } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DeveloperWizard, type Draft } from './DeveloperWizard';
 import { InstallConfirmation } from './InstallConfirmation';
@@ -19,8 +19,6 @@ import { usePluginStore } from '~/lib/stores/plugins';
 import { classNames } from '~/utils/classNames';
 
 type View = 'marketplace' | 'installed' | 'updates' | 'develop';
-
-const MARKETPLACE_URL = 'https://github.com/dustinwloring1988/bolt-marketplace';
 
 function PluginCard({
   plugin,
@@ -325,9 +323,10 @@ export default function PluginTab() {
         <>
           <header className="flex flex-wrap items-start justify-between gap-4">
             <div>
-              <h2 className="mt-1 text-2xl font-semibold text-bolt-elements-textPrimary">Plugin marketplace</h2>
+              <h2 className="mt-1 text-2xl font-semibold text-bolt-elements-textPrimary">NovaBuilder Plugins</h2>
               <p className="mt-1 max-w-2xl text-sm text-bolt-elements-textSecondary">
-                Install a reviewed plugin or update one you already use.
+                Enabled plugins add verified helper tools (text utilities, SEO helpers, JSON/CSV formatting, and dev
+                tools) that AI Chat can call automatically during conversations.
               </p>
             </div>
             <div className="flex flex-wrap gap-2">
@@ -428,9 +427,6 @@ export default function PluginTab() {
                 <button type="button" className={buttonClass} onClick={() => void refreshCatalog()}>
                   Try again
                 </button>
-                <a className={buttonClass} href={MARKETPLACE_URL} target="_blank" rel="noreferrer">
-                  <ExternalLink className="h-4 w-4" /> Open repository
-                </a>
               </div>
             </div>
           ) : null}
@@ -453,8 +449,7 @@ export default function PluginTab() {
               <Blocks className="mx-auto h-9 w-9 text-bolt-elements-textTertiary" />
               <h3 className="mt-3 font-medium text-bolt-elements-textPrimary">No plugins published yet</h3>
               <p className="mx-auto mt-1 max-w-md text-sm text-bolt-elements-textSecondary">
-                The marketplace repository is connected. Import a reviewed ZIP package or create a plugin draft to get
-                started.
+                Import a reviewed NovaBuilder plugin ZIP package or create a plugin draft to get started.
               </p>
               <button type="button" onClick={() => importInput.current?.click()} className={`${buttonClass} mt-4`}>
                 <Upload className="h-4 w-4" /> Install from ZIP

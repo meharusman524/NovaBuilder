@@ -1,7 +1,7 @@
 import JSZip from 'jszip';
 import { z } from 'zod';
+import { getOfficialPluginEntry, OFFICIAL_NOVABUILDER_PLUGINS } from './officialCatalog';
 import {
-  compareVersions,
   pluginCatalogSchema,
   pluginManifestSchema,
   type CatalogVersion,
@@ -9,17 +9,19 @@ import {
   type PluginManifest,
 } from './schema';
 
-const OWNER = 'dustinwloring1988';
-const REPOSITORY = 'bolt-marketplace';
-const MAX_JSON_BYTES = 1_000_000;
-const MAX_CATALOG_MANIFEST_BYTES = 5_000_000;
-const MAX_MANIFEST_CONCURRENCY = 6;
+const LEGACY_PLUGIN_PREFIXES = ['bolt.', 'boltdiy.', 'dustinwloring1988.'];
+const LEGACY_CACHE_KEY = 'bolt_marketplace_snapshot_v1';
+const OFFICIAL_CATALOG_COMMIT = '0'.repeat(40);
+
+export function isExcludedPluginId(id: string): boolean {
+  const normalized = id.trim().toLowerCase();
+  return LEGACY_PLUGIN_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+}
+
 const MAX_PACKAGE_BYTES = 5_000_000;
 const MAX_PACKAGE_FILES = 100;
 const MAX_EXPANDED_BYTES = 20_000_000;
 const FORBIDDEN_EXTENSIONS = /\.(?:js|mjs|cjs|jsx|ts|tsx|wasm|exe|dll|so|dylib|bat|cmd|ps1|sh)$/i;
-
-const commitResponseSchema = z.object({ sha: z.string().regex(/^[a-f0-9]{40}$/i) });
 
 export type MarketplacePlugin = {
   id: string;
@@ -35,87 +37,17 @@ export type MarketplaceSnapshot = {
   fetchedAt: string;
 };
 
-function getMarketplaceError(error: unknown): Error {
-  if (error instanceof z.ZodError) {
-    return new Error(
-      'Marketplace metadata is invalid. The repository needs valid plugin IDs, version paths, supported manifest fields, and SHA-256 hashes.',
-    );
-  }
-
-  return error instanceof Error ? error : new Error('Could not load the plugin marketplace.');
-}
-
-const CACHE_KEY = 'bolt_marketplace_snapshot_v1';
+const CACHE_KEY = 'novabuilder_marketplace_snapshot_v1';
 const encoder = new TextEncoder();
 
-async function readLimited(response: Response, maximumBytes: number): Promise<Uint8Array> {
-  if (!response.ok) {
-    throw new Error(
-      response.status === 404
-        ? 'The marketplace repository has no catalog yet.'
-        : `Marketplace request failed (${response.status}).`,
-    );
-  }
-
-  const length = Number(response.headers.get('content-length'));
-
-  if (Number.isFinite(length) && length > maximumBytes) {
-    throw new Error('Marketplace file exceeds the allowed size.');
-  }
-
-  if (!response.body) {
-    const bytes = new Uint8Array(await response.arrayBuffer());
-
-    if (bytes.byteLength > maximumBytes) {
-      throw new Error('Marketplace file exceeds the allowed size.');
+function clearLegacyMarketplaceCache() {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(LEGACY_CACHE_KEY);
     }
-
-    return bytes;
+  } catch {
+    // Ignore storage access errors in restricted contexts.
   }
-
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-
-  let size = 0;
-
-  while (true) {
-    const { done, value } = await reader.read();
-
-    if (done) {
-      break;
-    }
-
-    size += value.byteLength;
-
-    if (size > maximumBytes) {
-      await reader.cancel();
-      throw new Error('Marketplace file exceeds the allowed size.');
-    }
-
-    chunks.push(value);
-  }
-
-  const result = new Uint8Array(size);
-
-  let offset = 0;
-
-  for (const chunk of chunks) {
-    result.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-
-  return result;
-}
-
-async function fetchBytes(url: string, maximumBytes: number): Promise<Uint8Array> {
-  const response = await fetch(url, {
-    cache: 'no-store',
-    credentials: 'omit',
-    redirect: 'error',
-    headers: { Accept: 'application/json, application/octet-stream' },
-  });
-
-  return readLimited(response, maximumBytes);
 }
 
 function parseJson(bytes: Uint8Array): unknown {
@@ -309,96 +241,70 @@ function isCanonicalManifest(left: unknown, right: unknown): boolean {
   return canonical(left) === canonical(right);
 }
 
-function repoFileUrl(commit: string, path: string): string {
-  if (!/^[a-f0-9]{40}$/i.test(commit) || (!path.startsWith('catalog/') && !path.startsWith('plugins/'))) {
-    throw new Error('Marketplace reference is invalid.');
-  }
+async function buildOfficialPluginVersion(manifest: PluginManifest): Promise<{
+  version: CatalogVersion;
+  manifestBytes: Uint8Array;
+  packageBytes: Uint8Array;
+}> {
+  const manifestBytes = encoder.encode(`${JSON.stringify(manifest, null, 2)}\n`);
+  const packageBlob = await createPluginPackage(manifest);
+  const packageBytes = new Uint8Array(await packageBlob.arrayBuffer());
+  const folder = `plugins/${manifest.id.replace('.', '/')}/${manifest.version}`;
 
-  return `https://raw.githubusercontent.com/${OWNER}/${REPOSITORY}/${commit}/${path}`;
+  const version: CatalogVersion = {
+    version: manifest.version,
+    manifestPath: `${folder}/manifest.json`,
+    manifestSha256: await sha256(manifestBytes),
+    packagePath: `${folder}/package.zip`,
+    packageSha256: await sha256(packageBytes),
+    changelogPath: `${folder}/CHANGELOG.md`,
+  };
+
+  return { version, manifestBytes, packageBytes };
 }
 
 export async function fetchMarketplace(): Promise<MarketplaceSnapshot> {
-  let catalogError: unknown;
+  clearLegacyMarketplaceCache();
 
   try {
-    const headBytes = await fetchBytes(`https://api.github.com/repos/${OWNER}/${REPOSITORY}/commits/HEAD`, 32_000);
-    const { sha } = commitResponseSchema.parse(parseJson(headBytes));
-    const catalogBytes = await fetchBytes(repoFileUrl(sha, 'catalog/index.json'), MAX_JSON_BYTES);
-    const catalog = pluginCatalogSchema.parse(parseJson(catalogBytes));
+    const plugins: MarketplacePlugin[] = [];
+    const catalogEntries: PluginCatalog['plugins'] = [];
 
-    let nextPluginIndex = 0;
-    let manifestBytesFetched = 0;
+    for (const entry of OFFICIAL_NOVABUILDER_PLUGINS) {
+      const manifest = pluginManifestSchema.parse(entry.manifest);
+      const { version } = await buildOfficialPluginVersion(manifest);
+      plugins.push({ id: manifest.id, manifest, versions: [version] });
+      catalogEntries.push({ id: manifest.id, versions: [version] });
+    }
 
-    const plugins = new Array<MarketplacePlugin>(catalog.plugins.length);
+    const catalog = pluginCatalogSchema.parse({
+      schemaVersion: 1,
+      updatedAt: new Date().toISOString(),
+      plugins: catalogEntries,
+    });
 
-    const loadNextManifest = async () => {
-      while (true) {
-        const index = nextPluginIndex++;
-
-        if (index >= catalog.plugins.length) {
-          return;
-        }
-
-        const plugin = catalog.plugins[index];
-        const latest = [...plugin.versions].sort((left, right) => compareVersions(right.version, left.version))[0];
-        const manifestBytes = await fetchBytes(repoFileUrl(sha, latest.manifestPath), MAX_JSON_BYTES);
-        manifestBytesFetched += manifestBytes.byteLength;
-
-        if (manifestBytesFetched > MAX_CATALOG_MANIFEST_BYTES) {
-          throw new Error('Marketplace catalog exceeds the total manifest download limit.');
-        }
-
-        if ((await sha256(manifestBytes)) !== latest.manifestSha256.toLowerCase()) {
-          throw new Error(`Manifest integrity check failed for ${plugin.id}.`);
-        }
-
-        const manifest = pluginManifestSchema.parse(parseJson(manifestBytes));
-
-        if (manifest.id !== plugin.id || manifest.version !== latest.version) {
-          throw new Error(`Manifest identity does not match the catalog for ${plugin.id}.`);
-        }
-
-        plugins[index] = { id: plugin.id, manifest, versions: plugin.versions };
-      }
+    const snapshot: MarketplaceSnapshot = {
+      commit: OFFICIAL_CATALOG_COMMIT,
+      catalog,
+      plugins,
+      stale: false,
+      fetchedAt: new Date().toISOString(),
     };
-
-    await Promise.all(
-      Array.from({ length: Math.min(MAX_MANIFEST_CONCURRENCY, catalog.plugins.length) }, () => loadNextManifest()),
-    );
-
-    const snapshot = { commit: sha, catalog, plugins, stale: false, fetchedAt: new Date().toISOString() };
 
     try {
       localStorage.setItem(CACHE_KEY, JSON.stringify(snapshot));
     } catch {
-      // The live catalog is still usable when browser storage is unavailable.
+      // Built-in catalog still works when browser storage is unavailable.
     }
 
     return snapshot;
   } catch (error) {
-    catalogError = error;
+    throw error instanceof z.ZodError
+      ? new Error('NovaBuilder plugin catalog metadata is invalid.')
+      : error instanceof Error
+        ? error
+        : new Error('Could not load NovaBuilder plugins.');
   }
-
-  try {
-    const cached = localStorage.getItem(CACHE_KEY);
-
-    if (cached) {
-      const parsed = JSON.parse(cached) as MarketplaceSnapshot;
-      const validatedCatalog = pluginCatalogSchema.parse(parsed.catalog);
-
-      const validatedPlugins = parsed.plugins.map((plugin) => ({
-        id: plugin.id,
-        manifest: pluginManifestSchema.parse(plugin.manifest),
-        versions: validatedCatalog.plugins.find((entry) => entry.id === plugin.id)?.versions ?? [],
-      }));
-
-      return { ...parsed, catalog: validatedCatalog, plugins: validatedPlugins, stale: true };
-    }
-  } catch {
-    // Ignore a corrupt cache and report the original catalog error.
-  }
-
-  throw getMarketplaceError(catalogError);
 }
 
 async function validatePackage(bytes: Uint8Array, expected?: PluginManifest): Promise<PluginManifest> {
@@ -473,32 +379,30 @@ export async function installMarketplacePlugin(
   pluginId: string,
   version: CatalogVersion,
 ) {
+  if (isExcludedPluginId(pluginId)) {
+    throw new Error('Legacy third-party demo plugins are no longer supported in NovaBuilder.');
+  }
+
   const plugin = snapshot.plugins.find((entry) => entry.id === pluginId);
 
   if (!plugin || plugin.manifest.version !== version.version) {
-    throw new Error('The selected plugin version is not in the verified catalog snapshot.');
+    throw new Error('The selected plugin version is not in the NovaBuilder catalog.');
   }
 
-  const manifestBytes = await fetchBytes(repoFileUrl(snapshot.commit, version.manifestPath), MAX_JSON_BYTES);
+  const official = getOfficialPluginEntry(pluginId);
 
-  if ((await sha256(manifestBytes)) !== version.manifestSha256.toLowerCase()) {
-    throw new Error('Plugin manifest integrity check failed.');
+  if (!official) {
+    throw new Error('The selected plugin is not available in the NovaBuilder catalog.');
   }
 
-  const manifest = pluginManifestSchema.parse(parseJson(manifestBytes));
+  const manifest = pluginManifestSchema.parse(official.manifest);
+  const { manifestBytes, packageBytes, version: builtVersion } = await buildOfficialPluginVersion(manifest);
 
   if (
-    manifest.id !== pluginId ||
-    manifest.version !== version.version ||
-    !isCanonicalManifest(manifest, plugin.manifest)
+    builtVersion.manifestSha256 !== version.manifestSha256.toLowerCase() ||
+    builtVersion.packageSha256 !== version.packageSha256.toLowerCase()
   ) {
-    throw new Error('Plugin manifest changed after the marketplace was loaded.');
-  }
-
-  const packageBytes = await fetchBytes(repoFileUrl(snapshot.commit, version.packagePath), MAX_PACKAGE_BYTES);
-
-  if ((await sha256(packageBytes)) !== version.packageSha256.toLowerCase()) {
-    throw new Error('Plugin package integrity check failed.');
+    throw new Error('Plugin integrity check failed. Please refresh the plugin catalog.');
   }
 
   await validatePackage(packageBytes, manifest);
@@ -507,19 +411,25 @@ export async function installMarketplacePlugin(
     manifest,
     manifestBytes,
     packageBytes,
-    manifestSha256: version.manifestSha256,
-    packageSha256: version.packageSha256,
+    manifestSha256: builtVersion.manifestSha256,
+    packageSha256: builtVersion.packageSha256,
   };
 }
 
-export async function fetchMarketplaceChangelog(snapshot: MarketplaceSnapshot, version: CatalogVersion) {
+export async function fetchMarketplaceChangelog(_snapshot: MarketplaceSnapshot, version: CatalogVersion) {
   if (!version.changelogPath) {
     return undefined;
   }
 
-  const bytes = await fetchBytes(repoFileUrl(snapshot.commit, version.changelogPath), 32_000);
+  const match = version.changelogPath.match(/^plugins\/([^/]+)\/([^/]+)\//);
 
-  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  if (!match) {
+    return undefined;
+  }
+
+  const pluginId = `${match[1]}.${match[2]}`;
+
+  return getOfficialPluginEntry(pluginId)?.changelog;
 }
 
 export async function inspectLocalPackage(file: File) {

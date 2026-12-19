@@ -51,6 +51,38 @@ describe('WordPress & Blogger external publishing and exports', () => {
     expect(atom).toContain('&lt;h2&gt;Why Speed Matters');
   });
 
+  it('renders safe section images with captions in external HTML exports and strips unsafe URLs', () => {
+    const draft = createEmptyDraft({
+      title: 'Visual Guide',
+      slug: 'visual-guide',
+      sections: [
+        {
+          id: 'img-safe',
+          heading: 'Architecture Overview',
+          body: 'How components connect together.',
+          kind: 'standard',
+          imageUrl: 'https://example.com/images/architecture.jpg',
+          imageCaption: 'System architecture & data flow',
+        },
+        {
+          id: 'img-unsafe',
+          heading: 'Unsafe Section',
+          body: 'Should omit bad image URL.',
+          kind: 'standard',
+          imageUrl: 'javascript:alert(2)',
+          imageCaption: 'Should not appear',
+        },
+      ],
+    });
+
+    const html = compileDraftToExternalPostHtml(draft);
+    expect(html).toContain('<figure style="margin:18px 0;">');
+    expect(html).toContain('src="https://example.com/images/architecture.jpg"');
+    expect(html).toContain('>System architecture &amp; data flow</figcaption>');
+    expect(html).not.toContain('javascript:alert(2)');
+    expect(html).not.toContain('Should not appear');
+  });
+
   it('blocks private/SSRF WordPress URLs and uploads cleanly to valid public WordPress REST API', async () => {
     const blockedReq = new Request('http://localhost:3000/api/blog/publish-wordpress', {
       method: 'POST',

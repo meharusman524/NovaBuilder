@@ -7,15 +7,19 @@ import {
   Check,
   Download,
   Edit3,
+  ExternalLink,
+  Loader2,
   Minus,
   Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   Sparkles,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   blogAnalyticsStore,
   buildBlogAnalyticsCsv,
@@ -23,7 +27,9 @@ import {
   formatCompactNumber,
   formatDuration,
   getTodayIsoDate,
+  importBlogAnalyticsCsv,
   initBlogAnalytics,
+  matchBloggerPostsToDrafts,
   recordArticleAnalyticsSnapshot,
   removeKeywordRanking,
   resetBlogAnalytics,
@@ -32,7 +38,7 @@ import {
   type DashboardArticleRow,
   type DashboardKeywordRow,
 } from '~/lib/blog/blogAnalyticsStore';
-import type { BlogAnalyticsRange, BlogArticleDraft } from '~/types/blog';
+import type { BlogAnalyticsRange, BlogArticleDraft, BlogCsvImportResult, BloggerSyncedBlogStats } from '~/types/blog';
 
 interface BlogAnalyticsDashboardProps {
   drafts: BlogArticleDraft[];
@@ -40,6 +46,11 @@ interface BlogAnalyticsDashboardProps {
   onSelectDraftAndEdit: (articleId: string) => void;
   onAddKeywordToDraft?: (articleId: string, keyword: string) => void;
   onRemoveKeywordFromDraft?: (articleId: string, keyword: string) => void;
+  bloggerBlogId?: string;
+  bloggerAccessToken?: string;
+  bloggerApiKey?: string;
+  bloggerOAuthConnected?: boolean;
+  onOpenPublishTab?: () => void;
 }
 
 type StatusFilter = 'all' | 'published' | 'draft';
@@ -60,6 +71,11 @@ export function BlogAnalyticsDashboard({
   onSelectDraftAndEdit,
   onAddKeywordToDraft,
   onRemoveKeywordFromDraft,
+  bloggerBlogId,
+  bloggerAccessToken,
+  bloggerApiKey,
+  bloggerOAuthConnected,
+  onOpenPublishTab,
 }: BlogAnalyticsDashboardProps) {
   const analyticsMap = useStore(blogAnalyticsStore);
 
@@ -92,6 +108,13 @@ export function BlogAnalyticsDashboard({
   // Inline Edit Rank state
   const [editingKwKey, setEditingKwKey] = useState<string | null>(null);
   const [editingKwRankValue, setEditingKwRankValue] = useState('');
+
+  // CSV Import & Blogger Sync state
+  const csvInputRef = useRef<HTMLInputElement | null>(null);
+  const [csvImportResult, setCsvImportResult] = useState<BlogCsvImportResult | null>(null);
+  const [bloggerSyncBusy, setBloggerSyncBusy] = useState(false);
+  const [bloggerSyncError, setBloggerSyncError] = useState<string | null>(null);
+  const [bloggerStats, setBloggerStats] = useState<BloggerSyncedBlogStats | null>(null);
 
   useEffect(() => {
     initBlogAnalytics();
@@ -288,6 +311,78 @@ export function BlogAnalyticsDashboard({
     URL.revokeObjectURL(url);
   };
 
+  const handleImportCsvFile = async (file: File | null | undefined) => {
+    if (!file) {
+      return;
+    }
+
+    try {
+      const text = await file.text();
+      const result = importBlogAnalyticsCsv(text, drafts, activeDraftId || drafts[0]?.id);
+      setCsvImportResult(result);
+    } catch {
+      setCsvImportResult({
+        importedSnapshots: 0,
+        importedKeywords: 0,
+        skippedRows: 0,
+        warnings: ['Could not read the selected CSV file. Please try again.'],
+      });
+    } finally {
+      if (csvInputRef.current) {
+        csvInputRef.current.value = '';
+      }
+    }
+  };
+
+  const handleSyncBloggerStats = async () => {
+    const resolvedBlogId = (
+      bloggerBlogId ||
+      drafts.find((d) => d.publishedToBlogger?.blogId)?.publishedToBlogger?.blogId ||
+      ''
+    ).trim();
+
+    if (!resolvedBlogId) {
+      setBloggerSyncError('Add or select a Blogger Blog ID in the WordPress & Blogger tab first.');
+      return;
+    }
+
+    setBloggerSyncBusy(true);
+    setBloggerSyncError(null);
+
+    try {
+      const response = await fetch('/api/blog/blogger-stats', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          blogId: resolvedBlogId,
+          accessToken: bloggerAccessToken?.trim() || undefined,
+          apiKey: bloggerApiKey?.trim() || undefined,
+        }),
+      });
+
+      const payload = (await response.json().catch(() => ({}))) as BloggerSyncedBlogStats & { error?: string };
+
+      if (!response.ok || !payload?.blog?.id) {
+        setBloggerSyncError(payload.error || 'Could not sync Blogger stats right now.');
+        return;
+      }
+
+      setBloggerStats(payload);
+    } catch {
+      setBloggerSyncError('Network error while syncing Blogger stats.');
+    } finally {
+      setBloggerSyncBusy(false);
+    }
+  };
+
+  const bloggerPostMatches = useMemo(() => {
+    return bloggerStats ? matchBloggerPostsToDrafts(bloggerStats.posts, drafts) : [];
+  }, [bloggerStats, drafts]);
+
+  const totalSyncedComments = useMemo(() => {
+    return bloggerStats ? bloggerStats.posts.reduce((sum, p) => sum + p.commentCount, 0) : 0;
+  }, [bloggerStats]);
+
   // Chart Geometry
   const trendPoints = summary.dailyTrend;
 
@@ -443,6 +538,36 @@ export function BlogAnalyticsDashboard({
             </button>
           )}
 
+          <input
+            ref={csvInputRef}
+            type="file"
+            accept=".csv,text/csv"
+            aria-label="Import analytics CSV file"
+            className="hidden"
+            onChange={(e) => void handleImportCsvFile(e.target.files?.[0])}
+          />
+
+          <button
+            type="button"
+            disabled={bloggerSyncBusy}
+            onClick={() => void handleSyncBloggerStats()}
+            style={{ backgroundColor: '#1A1630' }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-purple-400/35 px-3 py-1.5 text-xs font-medium text-purple-200 hover:bg-purple-600/20 disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {bloggerSyncBusy ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+            <span>{bloggerSyncBusy ? 'Syncing…' : 'Sync Blogger'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => csvInputRef.current?.click()}
+            style={{ backgroundColor: '#1A1630' }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] px-3 py-1.5 text-xs font-medium text-gray-200 hover:border-purple-400/45 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Upload size={13} />
+            <span>Import CSV</span>
+          </button>
+
           <button
             type="button"
             onClick={handleExportCsv}
@@ -464,6 +589,137 @@ export function BlogAnalyticsDashboard({
           </button>
         </div>
       </div>
+
+      {/* CSV Import Result Feedback */}
+      {csvImportResult && (
+        <div
+          role="status"
+          className="rounded-xl border border-emerald-500/35 bg-emerald-950/25 px-4 py-2.5 text-xs text-emerald-100 flex flex-wrap items-center justify-between gap-2"
+        >
+          <div className="space-y-0.5">
+            <div>
+              Imported <span className="font-semibold text-white">{csvImportResult.importedSnapshots}</span> traffic
+              snapshot(s) and <span className="font-semibold text-white">{csvImportResult.importedKeywords}</span>{' '}
+              keyword ranking(s).
+            </div>
+            {csvImportResult.warnings.length > 0 && (
+              <div className="text-[11px] text-amber-200">{csvImportResult.warnings.join(' ')}</div>
+            )}
+          </div>
+          <button
+            type="button"
+            aria-label="Dismiss CSV import status"
+            onClick={() => setCsvImportResult(null)}
+            className="rounded-md p-1 text-emerald-200 hover:bg-emerald-900/40 cursor-pointer"
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
+
+      {/* Blogger Sync Error Banner */}
+      {bloggerSyncError && (
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-500/35 bg-rose-950/25 px-4 py-2.5 text-xs text-rose-200 flex flex-wrap items-center justify-between gap-2"
+        >
+          <span>{bloggerSyncError}</span>
+          <div className="flex items-center gap-2 shrink-0">
+            {!bloggerOAuthConnected && onOpenPublishTab && (
+              <button
+                type="button"
+                onClick={onOpenPublishTab}
+                className="rounded-md border border-rose-400/40 px-2 py-0.5 text-[11px] text-rose-100 hover:bg-rose-900/40 cursor-pointer"
+              >
+                Open Blogger Setup
+              </button>
+            )}
+            <button
+              type="button"
+              aria-label="Dismiss Blogger sync error"
+              onClick={() => setBloggerSyncError(null)}
+              className="rounded-md p-1 text-rose-200 hover:bg-rose-900/40 cursor-pointer"
+            >
+              <X size={13} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Live Blogger Stats Summary Card */}
+      {bloggerStats && (
+        <section
+          aria-label="Synced Blogger site stats"
+          className="rounded-2xl border border-purple-400/25 bg-[#130F28] px-5 py-4 space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5 min-w-0">
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-semibold text-white truncate">{bloggerStats.blog.name}</h3>
+                {bloggerStats.blog.url && (
+                  <a
+                    href={bloggerStats.blog.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] text-purple-300 hover:text-purple-200"
+                  >
+                    <ExternalLink size={11} />
+                    <span>Visit</span>
+                  </a>
+                )}
+              </div>
+              <p className="text-[11px] text-gray-400">
+                Synced from Blogger API v3 · {bloggerStats.blog.totalPosts} live posts · {bloggerStats.blog.totalPages}{' '}
+                pages · {totalSyncedComments} comments across latest {bloggerStats.posts.length} posts
+              </p>
+            </div>
+            <button
+              type="button"
+              aria-label="Close Blogger synced summary"
+              onClick={() => setBloggerStats(null)}
+              className="rounded-md p-1 text-gray-400 hover:text-white cursor-pointer"
+            >
+              <X size={14} />
+            </button>
+          </div>
+
+          {bloggerPostMatches.length > 0 && (
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
+              {bloggerPostMatches.slice(0, 6).map(({ matchedDraftId, post }) => (
+                <div
+                  key={post.id}
+                  className="rounded-xl border border-white/[0.08] bg-[#0B0918] px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="font-medium text-gray-100 truncate">{post.title}</div>
+                    <div className="text-[11px] text-gray-400">
+                      {post.commentCount} comments · {post.status}
+                    </div>
+                  </div>
+                  {matchedDraftId ? (
+                    <button
+                      type="button"
+                      onClick={() => onSelectDraftAndEdit(matchedDraftId)}
+                      className="rounded-md border border-purple-400/35 px-2 py-1 text-[10px] font-medium text-purple-200 hover:bg-purple-600/20 shrink-0 cursor-pointer"
+                    >
+                      Edit Draft
+                    </button>
+                  ) : post.url ? (
+                    <a
+                      href={post.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-[10px] text-gray-400 hover:text-purple-200 shrink-0"
+                    >
+                      Open
+                    </a>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Empty Tracking Onboarding Banner */}
       {!summary.hasRecordedData && !showSnapshotForm && (

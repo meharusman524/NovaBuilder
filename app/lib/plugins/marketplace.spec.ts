@@ -1,7 +1,13 @@
 import { webcrypto } from 'node:crypto';
 import JSZip from 'jszip';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { inspectLocalPackage } from './marketplace';
+import {
+  fetchMarketplace,
+  fetchMarketplaceChangelog,
+  inspectLocalPackage,
+  installMarketplacePlugin,
+  isExcludedPluginId,
+} from './marketplace';
 import type { PluginManifest } from './schema';
 
 const manifest: PluginManifest = {
@@ -65,5 +71,35 @@ describe('plugin package validation', () => {
     zip.file('assets/large.txt', 'a'.repeat(20_000_001));
 
     await expect(inspectLocalPackage(await asFile(zip))).rejects.toThrow(/exceeds 20 MB/i);
+  });
+
+  it('blocks all legacy Bolt, Bolt.diy, and dustinwloring1988 marketplace plugins', () => {
+    expect(isExcludedPluginId('bolt.demo')).toBe(true);
+    expect(isExcludedPluginId(' BOLT.THEME ')).toBe(true);
+    expect(isExcludedPluginId('boltdiy.text-utilities')).toBe(true);
+    expect(isExcludedPluginId('dustinwloring1988.simple')).toBe(true);
+    expect(isExcludedPluginId('novabuilder.text-utilities')).toBe(false);
+    expect(isExcludedPluginId('novabuilder.seo-helpers')).toBe(false);
+  });
+
+  it('loads all 4 built-in NovaBuilder official plugins with verified packages and changelogs', async () => {
+    const snapshot = await fetchMarketplace();
+    const ids = snapshot.plugins.map((entry) => entry.id);
+
+    expect(ids).toEqual([
+      'novabuilder.text-utilities',
+      'novabuilder.seo-helpers',
+      'novabuilder.data-formatter',
+      'novabuilder.dev-toolkit',
+    ]);
+    expect(snapshot.stale).toBe(false);
+
+    const seoPlugin = snapshot.plugins.find((entry) => entry.id === 'novabuilder.seo-helpers')!;
+    const installed = await installMarketplacePlugin(snapshot, seoPlugin.id, seoPlugin.versions[0]);
+    const changelog = await fetchMarketplaceChangelog(snapshot, seoPlugin.versions[0]);
+
+    expect(installed.manifest.id).toBe('novabuilder.seo-helpers');
+    expect(installed.packageBytes.byteLength).toBeGreaterThan(0);
+    expect(changelog).toContain('NovaBuilder SEO Helpers');
   });
 });

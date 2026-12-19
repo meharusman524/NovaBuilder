@@ -20,3 +20,20 @@ const ipc = {
 };
 
 contextBridge.exposeInMainWorld('ipc', ipc);
+
+contextBridge.exposeInMainWorld('imageEngine', {
+  getStatus: () => ipcRenderer.invoke('image-engine:status'),
+  onStatusChange: (callback: (info: { status: 'ready' | 'optimizing' | 'standard'; progress?: number }) => void) => {
+    const listener = (
+      _event: IpcRendererEvent,
+      info: { status: 'ready' | 'optimizing' | 'standard'; progress?: number },
+    ) => {
+      callback(info);
+    };
+    ipcRenderer.on('image-engine:status-changed', listener);
+
+    return () => {
+      ipcRenderer.removeListener('image-engine:status-changed', listener);
+    };
+  },
+});

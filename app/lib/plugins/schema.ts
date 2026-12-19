@@ -40,12 +40,14 @@ export const pluginManifestSchema = z
     contribution: z
       .object({
         type: z.literal('host-tool'),
-        adapter: z.enum(['text-utils']),
+        adapter: z.enum(['text-utils', 'seo-helpers', 'data-formatter', 'dev-toolkit']),
       })
       .strict(),
     capabilities: z.array(z.never()).max(0),
     tools: z
-      .array(z.enum(['count', 'transform']))
+      .array(
+        z.enum(['count', 'transform', 'slugify', 'meta-check', 'json-format', 'csv-parse', 'regex-test', 'encode']),
+      )
       .min(1)
       .max(2)
       .refine((tools) => new Set(tools).size === tools.length, 'Duplicate tool declaration'),

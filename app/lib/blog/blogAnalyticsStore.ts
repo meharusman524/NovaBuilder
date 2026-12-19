@@ -5,7 +5,9 @@ import type {
   BlogAnalyticsRange,
   BlogArticleAnalyticsRecord,
   BlogArticleDraft,
+  BlogCsvImportResult,
   BlogDailyViewPoint,
+  BloggerSyncedPostSummary,
   BlogKeywordRanking,
 } from '~/types/blog';
 
@@ -881,4 +883,316 @@ export function buildBlogAnalyticsCsv(summary: BlogDashboardSummary): string {
   }
 
   return `${lines.join('\n')}\n`;
+}
+
+export function parseCsvRows(csvText: string): string[][] {
+  const rows: string[][] = [];
+
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+
+  const cleaned = csvText.replace(/^\uFEFF/, '');
+
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    const next = cleaned[i + 1];
+
+    if (inQuotes) {
+      if (ch === '"' && next === '"') {
+        field += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        field += ch;
+      }
+
+      continue;
+    }
+
+    if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(field.trim());
+      field = '';
+    } else if (ch === '\r' && next === '\n') {
+      row.push(field.trim());
+      rows.push(row);
+      row = [];
+      field = '';
+      i++;
+    } else if (ch === '\n' || ch === '\r') {
+      row.push(field.trim());
+      rows.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += ch;
+    }
+  }
+
+  if (field.length > 0 || row.length > 0) {
+    row.push(field.trim());
+    rows.push(row);
+  }
+
+  return rows.filter((cells) => cells.some((cell) => cell.length > 0));
+}
+
+function parseDurationToSeconds(raw: string): number {
+  const trimmed = raw.trim();
+
+  if (!trimmed) {
+    return 0;
+  }
+
+  const mmss = trimmed.match(/^(\d+):(\d{1,2})$/);
+
+  if (mmss) {
+    return Number.parseInt(mmss[1], 10) * 60 + Number.parseInt(mmss[2], 10);
+  }
+
+  const minSec = trimmed.match(/(?:(\d+)\s*m(?:in)?)?\s*(?:(\d+)\s*s(?:ec)?)?/i);
+
+  if (minSec && (minSec[1] || minSec[2])) {
+    return (Number.parseInt(minSec[1] || '0', 10) || 0) * 60 + (Number.parseInt(minSec[2] || '0', 10) || 0);
+  }
+
+  const num = Number.parseFloat(trimmed.replace(/,/g, ''));
+
+  return Number.isFinite(num) && num >= 0 ? Math.round(num) : 0;
+}
+
+function parseNumericCell(raw: string): number | null {
+  const cleaned = raw.trim().replace(/,/g, '').replace(/%$/, '');
+
+  if (!cleaned || cleaned.toLowerCase() === 'unranked') {
+    return null;
+  }
+
+  const parsed = Number.parseFloat(cleaned);
+
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function findHeaderIndex(headers: string[], candidates: string[]): number {
+  return headers.findIndex((header) => candidates.includes(header));
+}
+
+function resolveDraftForCsvRow(
+  drafts: BlogArticleDraft[],
+  articleTitle: string,
+  slug: string,
+  pageUrl: string,
+  fallbackDraftId?: string,
+): BlogArticleDraft | null {
+  const lowerSlug = slug.trim().toLowerCase();
+  const lowerTitle = articleTitle.trim().toLowerCase();
+  const lowerUrl = pageUrl.trim().toLowerCase();
+
+  if (lowerSlug) {
+    const bySlug = drafts.find((d) => d.slug.trim().toLowerCase() === lowerSlug);
+
+    if (bySlug) {
+      return bySlug;
+    }
+  }
+
+  if (lowerUrl) {
+    const byUrl = drafts.find(
+      (d) =>
+        (d.publishedToBlogger?.url && d.publishedToBlogger.url.toLowerCase() === lowerUrl) ||
+        (d.slug && lowerUrl.includes(d.slug.toLowerCase())),
+    );
+
+    if (byUrl) {
+      return byUrl;
+    }
+  }
+
+  if (lowerTitle) {
+    const byTitle = drafts.find((d) => d.title.trim().toLowerCase() === lowerTitle);
+
+    if (byTitle) {
+      return byTitle;
+    }
+  }
+
+  if (fallbackDraftId) {
+    return drafts.find((d) => d.id === fallbackDraftId) || null;
+  }
+
+  return drafts[0] || null;
+}
+
+export function importBlogAnalyticsCsv(
+  csvText: string,
+  drafts: BlogArticleDraft[],
+  fallbackArticleId?: string,
+): BlogCsvImportResult {
+  initBlogAnalytics();
+
+  const rows = parseCsvRows(csvText);
+
+  if (rows.length < 2) {
+    return {
+      importedSnapshots: 0,
+      importedKeywords: 0,
+      skippedRows: 0,
+      warnings: ['CSV must include a header row and at least one data row.'],
+    };
+  }
+
+  const headers = rows[0].map((h) => h.trim().toLowerCase());
+  const sectionIdx = findHeaderIndex(headers, ['section', 'type']);
+  const articleIdx = findHeaderIndex(headers, ['article', 'title', 'article title']);
+  const slugIdx = findHeaderIndex(headers, ['slug', 'article slug']);
+  const pageIdx = findHeaderIndex(headers, ['page', 'top pages', 'url', 'target url']);
+  const dateIdx = findHeaderIndex(headers, ['date', 'last checked', 'day']);
+  const viewsIdx = findHeaderIndex(headers, ['views', 'clicks', 'pageviews', 'sessions']);
+  const readTimeIdx = findHeaderIndex(headers, ['avg read time', 'read time', 'read_seconds', 'avg_read_seconds']);
+  const keywordIdx = findHeaderIndex(headers, ['keyword', 'query', 'top queries']);
+  const rankIdx = findHeaderIndex(headers, ['serp rank', 'position', 'rank', 'average position']);
+  const prevRankIdx = findHeaderIndex(headers, ['previous rank', 'prev rank', 'previous position']);
+
+  if (viewsIdx === -1 && keywordIdx === -1 && rankIdx === -1) {
+    return {
+      importedSnapshots: 0,
+      importedKeywords: 0,
+      skippedRows: rows.length - 1,
+      warnings: [
+        'Unrecognized CSV columns. Include Views/Clicks or Keyword/Query/Position headers (NovaBuilder or Search Console CSV).',
+      ],
+    };
+  }
+
+  let importedSnapshots = 0;
+  let importedKeywords = 0;
+  let skippedRows = 0;
+
+  const warnings: string[] = [];
+
+  for (let i = 1; i < rows.length; i++) {
+    const cells = rows[i];
+    const section = sectionIdx >= 0 ? (cells[sectionIdx] || '').toLowerCase() : '';
+    const articleTitle = articleIdx >= 0 ? cells[articleIdx] || '' : '';
+    const slug = slugIdx >= 0 ? cells[slugIdx] || '' : '';
+    const pageUrl = pageIdx >= 0 ? cells[pageIdx] || '' : '';
+    const rawDate = dateIdx >= 0 ? cells[dateIdx] || '' : '';
+    const isoDate = /^\d{4}-\d{2}-\d{2}/.test(rawDate) ? rawDate.slice(0, 10) : getTodayIsoDate();
+
+    const targetDraft = resolveDraftForCsvRow(drafts, articleTitle, slug, pageUrl, fallbackArticleId);
+
+    if (!targetDraft) {
+      skippedRows++;
+      continue;
+    }
+
+    const rawKeyword = keywordIdx >= 0 ? (cells[keywordIdx] || '').trim() : '';
+    const rawRank = rankIdx >= 0 ? parseNumericCell(cells[rankIdx] || '') : null;
+    const rawPrevRank = prevRankIdx >= 0 ? parseNumericCell(cells[prevRankIdx] || '') : null;
+    const rawViews = viewsIdx >= 0 ? parseNumericCell(cells[viewsIdx] || '') : null;
+    const rawReadTime = readTimeIdx >= 0 ? parseDurationToSeconds(cells[readTimeIdx] || '') : 0;
+
+    let handledRow = false;
+
+    if (rawKeyword && section !== 'article performance') {
+      const normalizedRank = rawRank !== null && rawRank >= 1 ? Math.min(100, Math.round(rawRank)) : null;
+      const existingMap = blogAnalyticsStore.get();
+      const prevRecord = existingMap[targetDraft.id];
+      const existingKw = prevRecord?.keywordRankings.find((k) => k.keyword.toLowerCase() === rawKeyword.toLowerCase());
+
+      upsertKeywordRanking({
+        articleId: targetDraft.id,
+        keyword: rawKeyword,
+        position: normalizedRank,
+        targetUrl: pageUrl || targetDraft.publishedToBlogger?.url || `/blog/${targetDraft.slug}`,
+        lastChecked: isoDate,
+      });
+
+      if (rawPrevRank !== null && rawPrevRank >= 1 && !existingKw?.previousPosition) {
+        const currentMap = blogAnalyticsStore.get();
+        const rec = currentMap[targetDraft.id];
+
+        if (rec) {
+          const updatedRankings = rec.keywordRankings.map((item) =>
+            item.keyword.toLowerCase() === rawKeyword.toLowerCase()
+              ? { ...item, previousPosition: Math.min(100, Math.round(rawPrevRank)) }
+              : item,
+          );
+
+          const nextMap = { ...currentMap, [targetDraft.id]: { ...rec, keywordRankings: updatedRankings } };
+          blogAnalyticsStore.set(nextMap);
+          persistAnalytics(nextMap);
+        }
+      }
+
+      importedKeywords++;
+      handledRow = true;
+    }
+
+    if (rawViews !== null && rawViews >= 0 && section !== 'keyword ranking') {
+      recordArticleAnalyticsSnapshot({
+        articleId: targetDraft.id,
+        date: isoDate,
+        views: Math.round(rawViews),
+        mode: 'set',
+        avgReadSeconds: rawReadTime,
+      });
+      importedSnapshots++;
+      handledRow = true;
+    }
+
+    if (!handledRow) {
+      skippedRows++;
+    }
+  }
+
+  if (skippedRows > 0 && warnings.length === 0) {
+    warnings.push(`${skippedRows} row(s) skipped because no matching draft or metric value was found.`);
+  }
+
+  return {
+    importedSnapshots,
+    importedKeywords,
+    skippedRows,
+    warnings,
+  };
+}
+
+export interface BloggerPostMatchResult {
+  matchedDraftId: string | null;
+  post: BloggerSyncedPostSummary;
+}
+
+export function matchBloggerPostsToDrafts(
+  posts: BloggerSyncedPostSummary[],
+  drafts: BlogArticleDraft[],
+): BloggerPostMatchResult[] {
+  return posts.map((post) => {
+    const lowerUrl = post.url.trim().toLowerCase();
+    const lowerTitle = post.title.trim().toLowerCase();
+
+    const byPostId = drafts.find((d) => d.publishedToBlogger?.postId === post.id);
+
+    if (byPostId) {
+      return { matchedDraftId: byPostId.id, post };
+    }
+
+    const byUrl = lowerUrl
+      ? drafts.find((d) => d.publishedToBlogger?.url && d.publishedToBlogger.url.trim().toLowerCase() === lowerUrl)
+      : undefined;
+
+    if (byUrl) {
+      return { matchedDraftId: byUrl.id, post };
+    }
+
+    const byTitle = lowerTitle ? drafts.find((d) => d.title.trim().toLowerCase() === lowerTitle) : undefined;
+
+    return {
+      matchedDraftId: byTitle?.id || null,
+      post,
+    };
+  });
 }
