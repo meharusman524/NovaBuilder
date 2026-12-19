@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Readable } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { app, ipcMain, type BrowserWindow } from 'electron';
 import JSZip from 'jszip';
@@ -180,10 +180,13 @@ export function stopImageEngine(): void {
   }
 }
 
+const DEFAULT_STALL_TIMEOUT_MS = 25_000;
+const MAX_DOWNLOAD_ATTEMPTS = 3;
+
 /**
  * Downloads a verified binary archive or GGUF model with HTTP Range resume support.
- * Only appends on HTTP 206 Partial Content; resets from byte 0 if the server responds 200.
- * Verifies exact size and SHA-256 digest before atomically promoting `.part`.
+ * Uses a backpressure-safe Transform stream with a per-chunk stall watchdog and automatic retries
+ * so stalled CDN sockets never leave the UI frozen at 9% or keep an unflushed 0 KB file handle.
  */
 export async function downloadModelWithResume(options: {
   engineDir: string;
@@ -192,6 +195,8 @@ export async function downloadModelWithResume(options: {
   expectedSize?: number;
   expectedSha256?: string;
   minFreeBytes?: number;
+  stallTimeoutMs?: number;
+  maxAttempts?: number;
   signal?: AbortSignal;
   onProgress?: (percent: number) => void;
 }): Promise<string | null> {
@@ -199,6 +204,8 @@ export async function downloadModelWithResume(options: {
   const filename = options.filename ?? SD_TURBO_MODEL_CONFIG.filename;
   const expectedSize = options.expectedSize ?? SD_TURBO_MODEL_CONFIG.expectedSize;
   const expectedSha256 = options.expectedSha256 ?? SD_TURBO_MODEL_CONFIG.expectedSha256;
+  const stallTimeoutMs = options.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
+  const maxAttempts = Math.max(1, options.maxAttempts ?? MAX_DOWNLOAD_ATTEMPTS);
 
   const targetPath = path.join(options.engineDir, filename);
   const partPath = `${targetPath}.part`;
@@ -224,96 +231,172 @@ export async function downloadModelWithResume(options: {
     return null;
   }
 
-  let existingBytes = 0;
-
-  if (fs.existsSync(partPath)) {
-    const partStat = fs.statSync(partPath);
-
-    if (partStat.size > expectedSize) {
-      fs.unlinkSync(partPath);
-    } else {
-      existingBytes = partStat.size;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    if (options.signal?.aborted) {
+      return null;
     }
-  }
 
-  // If the partial file already reached exact size, just verify checksum & promote it.
-  if (existingBytes === expectedSize) {
-    const valid = await verifyFileSha256(partPath, expectedSha256);
+    let existingBytes = 0;
 
-    if (valid) {
+    if (fs.existsSync(partPath)) {
+      const partStat = fs.statSync(partPath);
+
+      if (partStat.size > expectedSize) {
+        fs.unlinkSync(partPath);
+      } else {
+        existingBytes = partStat.size;
+      }
+    }
+
+    // If the partial file already reached exact size, just verify checksum & promote it.
+    if (existingBytes === expectedSize) {
+      const valid = await verifyFileSha256(partPath, expectedSha256);
+
+      if (valid) {
+        fs.renameSync(partPath, targetPath);
+        options.onProgress?.(100);
+
+        return targetPath;
+      }
+
+      fs.unlinkSync(partPath);
+      existingBytes = 0;
+    }
+
+    const headers: Record<string, string> = {};
+
+    if (existingBytes > 0) {
+      headers.Range = `bytes=${existingBytes}-`;
+    }
+
+    const attemptController = new AbortController();
+    const onParentAbort = () => attemptController.abort(options.signal?.reason);
+
+    if (options.signal) {
+      options.signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+
+    let stallTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const resetStallTimer = () => {
+      if (stallTimer) {
+        clearTimeout(stallTimer);
+      }
+
+      stallTimer = setTimeout(() => {
+        attemptController.abort(new Error(`Download stalled for ${stallTimeoutMs}ms (${filename})`));
+      }, stallTimeoutMs);
+    };
+
+    try {
+      resetStallTimer();
+
+      const response = await fetch(url, {
+        headers,
+        redirect: 'follow',
+        signal: attemptController.signal,
+      });
+
+      if (response.status === 416 && existingBytes > 0) {
+        try {
+          fs.unlinkSync(partPath);
+        } catch {
+          // Ignore cleanup error and retry from byte 0.
+        }
+
+        continue;
+      }
+
+      if (!response.ok || !response.body) {
+        if (attempt === maxAttempts) {
+          return null;
+        }
+
+        continue;
+      }
+
+      // Append only when server honors Range with 206; otherwise overwrite cleanly from byte 0.
+      const isResuming = response.status === 206 && existingBytes > 0;
+
+      let downloaded = isResuming ? existingBytes : 0;
+      let lastReported = -1;
+
+      const fileStream = fs.createWriteStream(partPath, {
+        flags: isResuming ? 'a' : 'w',
+      });
+
+      const nodeStream = Readable.fromWeb(response.body as import('node:stream/web').ReadableStream<Uint8Array>);
+
+      const progressTransform = new Transform({
+        transform(chunk: Buffer, _encoding, callback) {
+          resetStallTimer();
+          downloaded += chunk.length;
+
+          const percent = Math.min(99, Math.floor((downloaded / expectedSize) * 100));
+
+          if (percent !== lastReported) {
+            lastReported = percent;
+            options.onProgress?.(percent);
+          }
+
+          callback(null, chunk);
+        },
+      });
+
+      await pipeline(nodeStream, progressTransform, fileStream, { signal: attemptController.signal });
+
+      const finalStat = fs.statSync(partPath);
+
+      if (finalStat.size !== expectedSize) {
+        if (finalStat.size > expectedSize) {
+          try {
+            fs.unlinkSync(partPath);
+          } catch {
+            // Ignore cleanup error.
+          }
+        }
+
+        if (attempt === maxAttempts) {
+          return null;
+        }
+
+        continue;
+      }
+
+      const checksumOk = await verifyFileSha256(partPath, expectedSha256);
+
+      if (!checksumOk) {
+        try {
+          fs.unlinkSync(partPath);
+        } catch {
+          // Ignore cleanup error.
+        }
+
+        if (attempt === maxAttempts) {
+          return null;
+        }
+
+        continue;
+      }
+
       fs.renameSync(partPath, targetPath);
       options.onProgress?.(100);
 
       return targetPath;
-    }
-
-    fs.unlinkSync(partPath);
-    existingBytes = 0;
-  }
-
-  const headers: Record<string, string> = {};
-
-  if (existingBytes > 0) {
-    headers.Range = `bytes=${existingBytes}-`;
-  }
-
-  const response = await fetch(url, {
-    headers,
-    redirect: 'follow',
-    signal: options.signal,
-  });
-
-  if (!response.ok || !response.body) {
-    return null;
-  }
-
-  // Append only when server honors Range with 206; otherwise overwrite cleanly from byte 0.
-  const isResuming = response.status === 206 && existingBytes > 0;
-
-  let downloaded = isResuming ? existingBytes : 0;
-  let lastReported = -1;
-
-  const fileStream = fs.createWriteStream(partPath, {
-    flags: isResuming ? 'a' : 'w',
-  });
-
-  const nodeStream = Readable.fromWeb(response.body as import('node:stream/web').ReadableStream<Uint8Array>);
-
-  nodeStream.on('data', (chunk: Buffer) => {
-    downloaded += chunk.length;
-
-    const percent = Math.min(99, Math.floor((downloaded / expectedSize) * 100));
-
-    if (percent !== lastReported) {
-      lastReported = percent;
-      options.onProgress?.(percent);
-    }
-  });
-
-  await pipeline(nodeStream, fileStream, { signal: options.signal });
-
-  const finalStat = fs.statSync(partPath);
-
-  if (finalStat.size !== expectedSize) {
-    return null;
-  }
-
-  const checksumOk = await verifyFileSha256(partPath, expectedSha256);
-
-  if (!checksumOk) {
-    try {
-      fs.unlinkSync(partPath);
     } catch {
-      // Ignore cleanup error.
-    }
+      if (options.signal?.aborted || attempt === maxAttempts) {
+        return null;
+      }
+    } finally {
+      if (stallTimer) {
+        clearTimeout(stallTimer);
+      }
 
-    return null;
+      options.signal?.removeEventListener('abort', onParentAbort);
+    }
   }
 
-  fs.renameSync(partPath, targetPath);
-  options.onProgress?.(100);
-
-  return targetPath;
+  return null;
 }
 
 /**

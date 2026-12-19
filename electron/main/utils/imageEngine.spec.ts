@@ -198,4 +198,111 @@ describe('Electron local SD-Turbo image engine', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('aborts stalled streams after stallTimeoutMs and resumes via HTTP Range on the next attempt', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nb-stall-'));
+    const fullData = Buffer.from('STALLED_FIRST_HALF_THEN_RESUMED_SECOND_HALF');
+    const firstChunk = fullData.subarray(0, 18);
+    const remaining = fullData.subarray(18);
+    const expectedSha256 = crypto.createHash('sha256').update(fullData).digest('hex');
+
+    let attemptCount = 0;
+
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      attemptCount += 1;
+
+      if (attemptCount === 1) {
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(firstChunk);
+
+              // Intentionally leave open without closing to simulate a stalled CDN socket.
+            },
+          }),
+          { status: 200 },
+        );
+      }
+
+      expect((init?.headers as Record<string, string>)?.Range).toBe(`bytes=${firstChunk.byteLength}-`);
+
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(remaining);
+            controller.close();
+          },
+        }),
+        { status: 206 },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const result = await downloadModelWithResume({
+        engineDir: tmpDir,
+        url: 'https://example.com/sd-server.zip',
+        filename: 'sd-server.zip',
+        expectedSize: fullData.byteLength,
+        expectedSha256,
+        stallTimeoutMs: 50,
+        maxAttempts: 3,
+      });
+
+      expect(attemptCount).toBe(2);
+      expect(result).toBe(path.join(tmpDir, 'sd-server.zip'));
+      expect(fs.readFileSync(result!)).toEqual(fullData);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('deletes stale .part and retries from byte 0 when server returns HTTP 416', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nb-416-'));
+    const fullData = Buffer.from('CLEAN_RETRY_AFTER_416');
+    const expectedSha256 = crypto.createHash('sha256').update(fullData).digest('hex');
+    const partPath = path.join(tmpDir, 'retry.zip.part');
+    fs.writeFileSync(partPath, Buffer.from('CORRUPT'));
+
+    let calls = 0;
+
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      calls += 1;
+
+      if (calls === 1) {
+        expect((init?.headers as Record<string, string>)?.Range).toBe('bytes=7-');
+        return new Response(null, { status: 416 });
+      }
+
+      expect((init?.headers as Record<string, string>)?.Range).toBeUndefined();
+
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(fullData);
+            controller.close();
+          },
+        }),
+        { status: 200 },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const result = await downloadModelWithResume({
+        engineDir: tmpDir,
+        url: 'https://example.com/retry.zip',
+        filename: 'retry.zip',
+        expectedSize: fullData.byteLength,
+        expectedSha256,
+        maxAttempts: 2,
+      });
+
+      expect(calls).toBe(2);
+      expect(result).toBe(path.join(tmpDir, 'retry.zip'));
+      expect(fs.readFileSync(result!)).toEqual(fullData);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
