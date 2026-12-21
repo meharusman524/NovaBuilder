@@ -61,16 +61,26 @@ const storage =
 const savedConnection = storage ? storage.getItem('supabase_connection') : null;
 const savedCredentials = storage ? storage.getItem('supabaseCredentials') : null;
 
-const initialState: SupabaseConnectionState = savedConnection
-  ? JSON.parse(savedConnection)
-  : {
-      user: null,
-      token: '',
-      stats: undefined,
-      selectedProjectId: undefined,
-      isConnected: false,
-      project: undefined,
-    };
+function loadInitialSupabaseState(): SupabaseConnectionState {
+  if (savedConnection) {
+    try {
+      return JSON.parse(savedConnection) as SupabaseConnectionState;
+    } catch {
+      storage?.removeItem('supabase_connection');
+    }
+  }
+
+  return {
+    user: null,
+    token: '',
+    stats: undefined,
+    selectedProjectId: undefined,
+    isConnected: false,
+    project: undefined,
+  };
+}
+
+const initialState: SupabaseConnectionState = loadInitialSupabaseState();
 
 if (savedCredentials && !initialState.credentials) {
   try {
@@ -160,12 +170,9 @@ export function updateSupabaseConnection(connection: Partial<SupabaseConnectionS
 }
 
 export function initializeSupabaseConnection() {
-  // Auto-connect using environment variable if available
-  const envToken = import.meta.env?.VITE_SUPABASE_ACCESS_TOKEN;
-
-  if (envToken && !supabaseConnection.get().token) {
-    updateSupabaseConnection({ token: envToken });
-    fetchSupabaseStats(envToken).catch(console.error);
+  // Check server-side credential availability instead of bundling private tokens into client JS.
+  if (!supabaseConnection.get().token) {
+    void checkSupabaseServerCredential();
   }
 }
 

@@ -3,7 +3,7 @@ import type { LoaderFunctionArgs } from 'react-router';
 import {
   buildBloggerSessionCookieHeader,
   buildBloggerStateCookieHeader,
-  consumeBloggerOAuthState,
+  consumeBloggerOAuthStateDetails,
   getBloggerEnv,
   getBloggerRedirectUri,
   readBloggerCookies,
@@ -19,12 +19,19 @@ export async function loader({ request, context }: LoaderFunctionArgs) {
   const oauthError = url.searchParams.get('error') ?? undefined;
   const code = url.searchParams.get('code') ?? undefined;
   const state = url.searchParams.get('state') ?? undefined;
-  const { stateNonce } = readBloggerCookies(request);
+  const { stateNonce, configId: cookieConfigId } = readBloggerCookies(request);
 
   const clearStateCookieHeader = buildBloggerStateCookieHeader('', 0);
-  const env = getBloggerEnv(context?.cloudflare?.env as unknown as Record<string, unknown> | undefined);
+  const stateResult = !oauthError && code ? consumeBloggerOAuthStateDetails(state, stateNonce) : { valid: false };
+  const resolvedConfigId = stateResult.configId || cookieConfigId;
 
-  if (oauthError || !code || !consumeBloggerOAuthState(state, stateNonce)) {
+  const env = getBloggerEnv(
+    context?.cloudflare?.env as unknown as Record<string, unknown> | undefined,
+    request,
+    resolvedConfigId,
+  );
+
+  if (oauthError || !code || !stateResult.valid) {
     const headers = new Headers({
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
@@ -83,6 +90,7 @@ export async function loader({ request, context }: LoaderFunctionArgs) {
       accessToken: tokenData.access_token,
       refreshToken: tokenData.refresh_token,
       expiresInSec: tokenData.expires_in,
+      configId: resolvedConfigId,
     });
 
     const headers = new Headers({

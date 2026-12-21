@@ -62,6 +62,12 @@ export default defineConfig((config) => {
     clearStaleTypegenLock(process.cwd());
   }
 
+  const extraAllowedHosts = (process.env.VITE_ALLOWED_HOSTS || '')
+    .split(',')
+    .map((host) => host.trim())
+    .filter(Boolean);
+  const allowedHosts = ['localhost', '127.0.0.1', '[::1]', '.run.app', ...extraAllowedHosts];
+
   return {
     define: {
       'process.env.NODE_ENV': JSON.stringify(process.env.NODE_ENV),
@@ -72,7 +78,7 @@ export default defineConfig((config) => {
     server: {
       host: '0.0.0.0',
       port: 3000,
-      allowedHosts: true,
+      allowedHosts,
       // Worker scripts need the same embedder policy as the app document.
       headers: {
         'Cross-Origin-Embedder-Policy': 'credentialless',
@@ -86,7 +92,7 @@ export default defineConfig((config) => {
     preview: {
       host: '0.0.0.0',
       port: 3000,
-      allowedHosts: true,
+      allowedHosts,
       headers: {
         'Cross-Origin-Embedder-Policy': 'credentialless',
         'Cross-Origin-Opener-Policy': 'same-origin',
@@ -97,6 +103,7 @@ export default defineConfig((config) => {
     },
     build: {
       target: 'esnext',
+      sourcemap: false,
       // Optimize chunk splitting for better caching
       rollupOptions: {
         output: {
@@ -175,7 +182,8 @@ export default defineConfig((config) => {
          */
         '@octokit/rest',
         '@webcontainer/api',
-        'shiki',
+        'shiki/core',
+        'shiki/engine/oniguruma',
         'diff',
         'istextorbinary',
         'jszip',
@@ -185,8 +193,6 @@ export default defineConfig((config) => {
         'remark-gfm',
         'rehype-raw',
         'rehype-sanitize',
-        'react-dnd',
-        'react-dnd-html5-backend',
         'react-resizable-panels',
         'react-window',
         'date-fns',
@@ -224,6 +230,9 @@ export default defineConfig((config) => {
         build: { manifest: true },
       },
       ssr: {
+        build: {
+          sourcemap: false,
+        },
         define: {
           'process.env.APP_URL': JSON.stringify(process.env.APP_URL || ''),
           'process.env.GOOGLE_BLOGGER_CLIENT_ID': JSON.stringify(process.env.GOOGLE_BLOGGER_CLIENT_ID || ''),

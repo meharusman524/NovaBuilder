@@ -133,6 +133,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
   );
 }
 
+import { ClientOnly } from 'remix-utils/client-only';
+import { ProjectCloseGuard } from './components/chat/ProjectCloseGuard.client';
 import { PerformanceMonitor } from './components/debug/PerformanceMonitor';
 import { journeys, observeWebVitals } from './lib/performance/metrics';
 import { prebootWebContainer } from './lib/performance/webcontainer-optimizer';
@@ -194,6 +196,7 @@ export default function App() {
   return (
     <>
       <Outlet />
+      <ClientOnly>{() => <ProjectCloseGuard />}</ClientOnly>
       <PerformanceMonitor />
     </>
   );

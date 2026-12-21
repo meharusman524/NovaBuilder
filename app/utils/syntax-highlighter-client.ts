@@ -9,7 +9,10 @@ import type { BundledLanguage, BundledTheme } from 'shiki';
 interface PendingRequest {
   resolve: (html: string) => void;
   reject: (error: Error) => void;
+  timeoutId: ReturnType<typeof setTimeout>;
 }
+
+const HIGHLIGHT_TIMEOUT_MS = 15_000;
 
 export class SyntaxHighlighterClient {
   private worker: Worker | null = null;
@@ -23,6 +26,10 @@ export class SyntaxHighlighterClient {
   }
 
   private initWorker(): void {
+    if (typeof Worker === 'undefined') {
+      return;
+    }
+
     try {
       this.worker = new Worker(new URL('../workers/syntax-highlighter.worker.ts', import.meta.url), { type: 'module' });
 
@@ -31,6 +38,7 @@ export class SyntaxHighlighterClient {
         const pending = this.pendingRequests.get(id);
 
         if (pending) {
+          clearTimeout(pending.timeoutId);
           this.pendingRequests.delete(id);
 
           if (error) {
@@ -42,16 +50,17 @@ export class SyntaxHighlighterClient {
       });
 
       this.worker.addEventListener('error', (error) => {
-        console.error('Worker error:', error);
+        console.warn('Syntax highlighter worker error:', error);
 
-        // Reject all pending requests
-        this.pendingRequests.forEach(({ reject }) => {
+        // Reject all pending requests and clear their timers
+        this.pendingRequests.forEach(({ reject, timeoutId }) => {
+          clearTimeout(timeoutId);
           reject(new Error('Worker error'));
         });
         this.pendingRequests.clear();
       });
     } catch (error) {
-      console.error('Failed to initialize syntax highlighter worker:', error);
+      console.warn('Failed to initialize syntax highlighter worker:', error);
     }
   }
 
@@ -76,15 +85,14 @@ export class SyntaxHighlighterClient {
     const id = `highlight-${++this.requestCounter}`;
 
     const promise = new Promise<string>((resolve, reject) => {
-      this.pendingRequests.set(id, { resolve, reject });
-
-      // Timeout after 5 seconds
-      setTimeout(() => {
+      const timeoutId = setTimeout(() => {
         if (this.pendingRequests.has(id)) {
           this.pendingRequests.delete(id);
-          reject(new Error('Highlight request timeout'));
+          resolve(this.fallbackHighlight(code));
         }
-      }, 5000);
+      }, HIGHLIGHT_TIMEOUT_MS);
+
+      this.pendingRequests.set(id, { resolve, reject, timeoutId });
     });
 
     // Send request to worker
@@ -98,21 +106,23 @@ export class SyntaxHighlighterClient {
     try {
       const html = await promise;
 
-      // Cache the result
-      this.cache.set(cacheKey, html);
+      // Only cache real worker output, not plain fallback HTML.
+      if (!html.startsWith('<pre><code>')) {
+        this.cache.set(cacheKey, html);
 
-      // Limit cache size (LRU-like)
-      if (this.cache.size > this.MAX_CACHE_SIZE) {
-        const firstKey = this.cache.keys().next().value;
+        // Limit cache size (LRU-like)
+        if (this.cache.size > this.MAX_CACHE_SIZE) {
+          const firstKey = this.cache.keys().next().value;
 
-        if (firstKey) {
-          this.cache.delete(firstKey);
+          if (firstKey) {
+            this.cache.delete(firstKey);
+          }
         }
       }
 
       return html;
     } catch (error) {
-      console.error('Highlight error:', error);
+      console.warn('Highlight fallback used:', error);
       return this.fallbackHighlight(code);
     }
   }
@@ -164,6 +174,7 @@ export class SyntaxHighlighterClient {
       this.worker = null;
     }
 
+    this.pendingRequests.forEach(({ timeoutId }) => clearTimeout(timeoutId));
     this.pendingRequests.clear();
     this.cache.clear();
   }

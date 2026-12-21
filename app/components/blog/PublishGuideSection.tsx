@@ -96,14 +96,14 @@ const BLOGGER_STEPS: GuideStep[] = [
       'Open Google Cloud Console → APIs & Services → Library, search "Blogger API v3", and click Enable.',
       'Open Credentials (https://console.cloud.google.com/apis/credentials), click Create Credentials → OAuth client ID → Web application.',
       'Under Authorized redirect URIs, paste your app callback URL ending in /auth/blogger/callback (copy it directly from the Upload to Blogger card above).',
-      'Copy the Client ID and Client Secret into Settings → Secrets as GOOGLE_BLOGGER_CLIENT_ID and GOOGLE_BLOGGER_CLIENT_SECRET (and optionally create an API Key as GOOGLE_BLOGGER_API_KEY for URL lookup).',
+      'Copy the Client ID and Client Secret into "OAuth App Setup" inside the Upload to Blogger panel above (or set GOOGLE_BLOGGER_CLIENT_ID and GOOGLE_BLOGGER_CLIENT_SECRET in .env). Optionally add an API Key as GOOGLE_BLOGGER_API_KEY for URL lookup.',
       'Click Connect Google Blogger once—NovaBuilder stores a refresh token securely on the server, auto-saves your Blog ID, and lets you publish, schedule, or update posts anytime.',
     ],
     tip: 'If you prefer zero setup, use Method A (.xml Import) or Method B (Copy HTML) below—or paste a manual 1-hour token from Step 04.',
     imageSrc: '/assets/blog-guide/blogger_detail_oauth_playground_1797152488368.jpg',
     imageAlt: 'Google OAuth 2.0 flow for connecting Blogger API v3 and refreshing tokens automatically',
     imageGuideNote:
-      'Once your Google Cloud Client ID & Secret are saved in Settings → Secrets, clicking Connect Google Blogger handles authorization and token refresh automatically.',
+      'Once your Google Cloud Client ID & Secret are saved in OAuth App Setup (or .env), clicking Connect Google Blogger handles authorization and token refresh automatically.',
     copyItems: [
       { label: 'Google Cloud Credentials', value: 'https://console.cloud.google.com/apis/credentials' },
       { label: 'Blogger API Scope', value: 'https://www.googleapis.com/auth/blogger' },

@@ -13,20 +13,82 @@ export interface PreviewInfo {
   port: number;
   ready: boolean;
   baseUrl: string;
+  refreshVersion?: number;
 }
 
 // Create a broadcast channel for preview updates
 const PREVIEW_CHANNEL = 'preview-updates';
+const WEBCONTAINER_HOST_RE = /^https?:\/\/([A-Za-z0-9-]+)\.local(?:-credentialless|-corp)?\.webcontainer-api\.io/;
+
+// Guard against wrapping localStorage.setItem multiple times across store instances.
+let originalLocalStorageSetItem: typeof localStorage.setItem | null = null;
+
+const storageSyncListeners = new Set<() => void>();
+
+function registerStorageSyncListener(listener: () => void): () => void {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') {
+    return () => {
+      // No-op in non-browser environments.
+    };
+  }
+
+  if (!originalLocalStorageSetItem) {
+    originalLocalStorageSetItem = localStorage.setItem.bind(localStorage);
+
+    localStorage.setItem = (key: string, value: string) => {
+      originalLocalStorageSetItem?.(key, value);
+
+      for (const callback of storageSyncListeners) {
+        callback();
+      }
+    };
+  }
+
+  storageSyncListeners.add(listener);
+
+  return () => {
+    storageSyncListeners.delete(listener);
+  };
+}
+
+/**
+ * Resolves a valid active preview index after previews are added, updated, or closed.
+ * Preserves the previously selected port whenever it is still present.
+ */
+export function resolveActivePreviewIndex(
+  previews: PreviewInfo[],
+  currentIndex: number,
+  preferredPort?: number | null,
+): number {
+  if (previews.length === 0) {
+    return 0;
+  }
+
+  if (preferredPort !== undefined && preferredPort !== null) {
+    const portIndex = previews.findIndex((preview) => preview.port === preferredPort);
+
+    if (portIndex !== -1) {
+      return portIndex;
+    }
+  }
+
+  if (currentIndex >= 0 && currentIndex < previews.length) {
+    return currentIndex;
+  }
+
+  return Math.max(0, previews.length - 1);
+}
 
 export class PreviewsStore {
   #availablePreviews = new Map<number, PreviewInfo>();
   #webcontainer: Promise<WebContainer>;
   #broadcastChannel?: BroadcastChannel;
   #lastUpdate = new Map<string, number>();
-  #watchedFiles = new Set<string>();
-  #refreshTimeouts = new Map<string, NodeJS.Timeout>();
+  #refreshTimeouts = new Map<string, ReturnType<typeof setTimeout>>();
   #REFRESH_DELAY = 300;
   #storageChannel?: BroadcastChannel;
+  #unregisterStorageSync?: () => void;
+  #disposed = false;
 
   previews = atom<PreviewInfo[]>([]);
 
@@ -36,16 +98,25 @@ export class PreviewsStore {
     this.#storageChannel = this.#maybeCreateChannel('storage-sync-channel');
 
     if (this.#broadcastChannel) {
-      // Listen for preview updates from other tabs
       this.#broadcastChannel.onmessage = (event) => {
-        const { type, previewId } = event.data;
+        const data = event?.data;
 
-        if (type === 'file-change') {
-          const timestamp = event.data.timestamp;
+        if (!data || typeof data !== 'object') {
+          return;
+        }
+
+        const { type, previewId, timestamp } = data as {
+          type?: string;
+          previewId?: string;
+          timestamp?: number;
+        };
+
+        if (type === 'file-change' && typeof previewId === 'string') {
+          const eventTimestamp = typeof timestamp === 'number' ? timestamp : Date.now();
           const lastUpdate = this.#lastUpdate.get(previewId) || 0;
 
-          if (timestamp > lastUpdate) {
-            this.#lastUpdate.set(previewId, timestamp);
+          if (eventTimestamp >= lastUpdate) {
+            this.#lastUpdate.set(previewId, eventTimestamp);
             this.refreshPreview(previewId);
           }
         }
@@ -53,25 +124,26 @@ export class PreviewsStore {
     }
 
     if (this.#storageChannel) {
-      // Listen for storage sync messages
       this.#storageChannel.onmessage = (event) => {
-        const { storage, source } = event.data;
+        const data = event?.data;
 
-        if (storage && source !== this._getTabId()) {
+        if (!data || typeof data !== 'object') {
+          return;
+        }
+
+        const { storage, source } = data as { storage?: Record<string, string>; source?: string };
+
+        if (storage && typeof storage === 'object' && source !== this._getTabId()) {
           this._syncStorage(storage);
         }
       };
     }
 
-    // Override localStorage setItem to catch all changes
-    if (typeof window !== 'undefined') {
-      const originalSetItem = localStorage.setItem;
-
-      localStorage.setItem = (...args) => {
-        originalSetItem.apply(localStorage, args);
+    this.#unregisterStorageSync = registerStorageSyncListener(() => {
+      if (!this.#disposed) {
         this._broadcastStorageSync();
-      };
-    }
+      }
+    });
 
     this.#init();
   }
@@ -112,19 +184,19 @@ export class PreviewsStore {
     return '';
   }
 
-  // Sync storage data between tabs
+  // Sync storage data between tabs without triggering recursive broadcasts or touching unrelated iframes.
   private _syncStorage(storage: Record<string, string>) {
     if (typeof window !== 'undefined') {
+      const setItem = originalLocalStorageSetItem ?? Object.getPrototypeOf(localStorage).setItem;
+
       Object.entries(storage).forEach(([key, value]) => {
         try {
-          const originalSetItem = Object.getPrototypeOf(localStorage).setItem;
-          originalSetItem.call(localStorage, key, value);
+          setItem.call(localStorage, key, value);
         } catch (error) {
           console.error('[Preview] Error syncing storage:', error);
         }
       });
 
-      // Force a refresh after syncing storage
       const previews = this.previews.get();
       previews.forEach((preview) => {
         const previewId = this.getPreviewId(preview.baseUrl);
@@ -133,21 +205,12 @@ export class PreviewsStore {
           this.refreshPreview(previewId);
         }
       });
-
-      // Reload the page content
-      if (typeof window !== 'undefined' && window.location) {
-        const iframe = document.querySelector('iframe');
-
-        if (iframe) {
-          iframe.src = iframe.src;
-        }
-      }
     }
   }
 
   // Broadcast storage state to other tabs
   private _broadcastStorageSync() {
-    if (typeof window !== 'undefined') {
+    if (typeof window !== 'undefined' && this.#storageChannel) {
       const storage: Record<string, string> = {};
 
       for (let i = 0; i < localStorage.length; i++) {
@@ -158,7 +221,7 @@ export class PreviewsStore {
         }
       }
 
-      this.#storageChannel?.postMessage({
+      this.#storageChannel.postMessage({
         type: 'storage-sync',
         storage,
         source: this._getTabId(),
@@ -167,56 +230,98 @@ export class PreviewsStore {
     }
   }
 
-  async #init() {
-    const webcontainer = await this.#webcontainer;
+  #upsertPreview(port: number, ready: boolean, baseUrl: string, bumpVersion = false) {
+    if (this.#disposed) {
+      return;
+    }
 
-    // Listen for server ready events
-    webcontainer.on('server-ready', (port, url) => {
-      console.log('[Preview] Server ready on port:', port, url);
-      this.broadcastUpdate(url);
+    const existing = this.#availablePreviews.get(port);
 
-      let previewInfo = this.#availablePreviews.get(port);
+    const shouldBumpVersion = bumpVersion || !existing || existing.baseUrl !== baseUrl || (!existing.ready && ready);
+    const nextVersion = existing ? (existing.refreshVersion ?? 0) + (shouldBumpVersion ? 1 : 0) : 1;
 
-      const previews = this.previews.get();
+    const updated: PreviewInfo = {
+      port,
+      ready,
+      baseUrl,
+      refreshVersion: nextVersion,
+    };
 
-      if (!previewInfo) {
-        previewInfo = { port, ready: true, baseUrl: url };
-        this.#availablePreviews.set(port, previewInfo);
-        previews.push(previewInfo);
-      } else {
-        previewInfo.ready = true;
-        previewInfo.baseUrl = url;
+    this.#availablePreviews.set(port, updated);
+
+    const currentList = this.previews.get();
+    const existingIndex = currentList.findIndex((preview) => preview.port === port);
+
+    if (existingIndex === -1) {
+      this.previews.set([...currentList, updated]);
+    } else {
+      const nextList = [...currentList];
+      nextList[existingIndex] = updated;
+      this.previews.set(nextList);
+    }
+  }
+
+  #removePreview(port: number) {
+    if (this.#disposed) {
+      return;
+    }
+
+    const existing = this.#availablePreviews.get(port);
+
+    if (existing) {
+      const previewId = this.getPreviewId(existing.baseUrl);
+
+      if (previewId) {
+        const pendingTimeout = this.#refreshTimeouts.get(previewId);
+
+        if (pendingTimeout) {
+          clearTimeout(pendingTimeout);
+          this.#refreshTimeouts.delete(previewId);
+        }
+
+        this.#lastUpdate.delete(previewId);
       }
+    }
 
-      this.previews.set([...previews]);
+    this.#availablePreviews.delete(port);
+    this.previews.set(this.previews.get().filter((preview) => preview.port !== port));
+  }
 
-      // Initial storage sync when preview is ready
-      this._broadcastStorageSync();
-    });
+  async #init() {
+    let wc: WebContainer;
 
-    // Listen for port events
-    webcontainer.on('port', (port, type, url) => {
-      let previewInfo = this.#availablePreviews.get(port);
+    try {
+      wc = await this.#webcontainer;
+    } catch (error) {
+      console.warn('[Preview] WebContainer unavailable:', error);
+      return;
+    }
 
-      if (type === 'close') {
-        this.#availablePreviews.delete(port);
-        this.previews.set(this.previews.get().filter((preview) => preview.port !== port));
+    if (this.#disposed) {
+      return;
+    }
 
+    wc.on('server-ready', (port, url) => {
+      if (this.#disposed) {
         return;
       }
 
-      const previews = this.previews.get();
+      this.#upsertPreview(port, true, url, true);
+      this.broadcastUpdate(url);
+      this._broadcastStorageSync();
+    });
 
-      if (!previewInfo) {
-        previewInfo = { port, ready: type === 'open', baseUrl: url };
-        this.#availablePreviews.set(port, previewInfo);
-        previews.push(previewInfo);
+    wc.on('port', (port, type, url) => {
+      if (this.#disposed) {
+        return;
       }
 
-      previewInfo.ready = type === 'open';
-      previewInfo.baseUrl = url;
+      if (type === 'close') {
+        this.#removePreview(port);
+        return;
+      }
 
-      this.previews.set([...previews]);
+      this.#upsertPreview(port, type === 'open', url, type === 'open');
 
       if (type === 'open') {
         this.broadcastUpdate(url);
@@ -224,9 +329,9 @@ export class PreviewsStore {
     });
   }
 
-  // Helper to extract preview ID from URL
+  // Helper to extract preview ID from WebContainer URL
   getPreviewId(url: string): string | null {
-    const match = url.match(/^https?:\/\/([^.]+)\.local-credentialless\.webcontainer-api\.io/);
+    const match = url.match(WEBCONTAINER_HOST_RE);
     return match ? match[1] : null;
   }
 
@@ -270,31 +375,41 @@ export class PreviewsStore {
     }
   }
 
-  // Method to refresh a specific preview
+  // Refresh a specific preview by incrementing its immutable refreshVersion.
   refreshPreview(previewId: string) {
-    // Clear any pending refresh for this preview
     const existingTimeout = this.#refreshTimeouts.get(previewId);
 
     if (existingTimeout) {
       clearTimeout(existingTimeout);
     }
 
-    // Set a new timeout for this refresh
     const timeout = setTimeout(() => {
-      const previews = this.previews.get();
-      const preview = previews.find((p) => this.getPreviewId(p.baseUrl) === previewId);
+      this.#refreshTimeouts.delete(previewId);
 
-      if (preview) {
-        preview.ready = false;
-        this.previews.set([...previews]);
-
-        requestAnimationFrame(() => {
-          preview.ready = true;
-          this.previews.set([...previews]);
-        });
+      if (this.#disposed) {
+        return;
       }
 
-      this.#refreshTimeouts.delete(previewId);
+      const previews = this.previews.get();
+      const targetIndex = previews.findIndex((p) => this.getPreviewId(p.baseUrl) === previewId);
+
+      if (targetIndex === -1) {
+        return;
+      }
+
+      const current = previews[targetIndex];
+
+      const updated: PreviewInfo = {
+        ...current,
+        ready: true,
+        refreshVersion: (current.refreshVersion ?? 0) + 1,
+      };
+
+      this.#availablePreviews.set(updated.port, updated);
+
+      const nextList = [...previews];
+      nextList[targetIndex] = updated;
+      this.previews.set(nextList);
     }, this.#REFRESH_DELAY);
 
     this.#refreshTimeouts.set(previewId, timeout);
@@ -308,6 +423,7 @@ export class PreviewsStore {
 
       if (previewId) {
         this.broadcastFileChange(previewId);
+        this.refreshPreview(previewId);
       }
     }
   }
@@ -321,6 +437,14 @@ export class PreviewsStore {
     this.#availablePreviews.clear();
     this.#lastUpdate.clear();
     this.previews.set([]);
+  }
+
+  dispose() {
+    this.#disposed = true;
+    this.reset();
+    this.#unregisterStorageSync?.();
+    this.#broadcastChannel?.close();
+    this.#storageChannel?.close();
   }
 }
 

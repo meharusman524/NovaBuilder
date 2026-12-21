@@ -44,6 +44,29 @@ function setLevel(level: DebugLevel) {
   currentLevel = level;
 }
 
+const SECRET_PATTERNS: Array<[RegExp, string]> = [
+  [/\b(Bearer\s+)[A-Za-z0-9._\-~+/=]{8,}/gi, '$1[REDACTED]'],
+  [/\b(sk-(?:proj-|ant-)?[A-Za-z0-9_\-]{12,})\b/g, '[REDACTED_KEY]'],
+  [/\b(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, '[REDACTED_TOKEN]'],
+  [/\b(glpat-[A-Za-z0-9_\-]{16,})\b/g, '[REDACTED_TOKEN]'],
+  [/\b(AIza[0-9A-Za-z_\-]{25,})\b/g, '[REDACTED_KEY]'],
+  [/((?:api[_-]?key|access[_-]?token|authorization)\s*[=:]\s*['"]?)[^'"\s,}]{8,}/gi, '$1[REDACTED]'],
+];
+
+function redactSecrets(value: unknown): unknown {
+  if (typeof value !== 'string') {
+    return value;
+  }
+
+  let redacted = value;
+
+  for (const [pattern, replacement] of SECRET_PATTERNS) {
+    redacted = redacted.replace(pattern, replacement);
+  }
+
+  return redacted;
+}
+
 function log(level: DebugLevel, scope: string | undefined, messages: any[]) {
   const levelOrder: DebugLevel[] = ['trace', 'debug', 'info', 'warn', 'error', 'none'];
 
@@ -56,7 +79,9 @@ function log(level: DebugLevel, scope: string | undefined, messages: any[]) {
     return;
   }
 
-  const allMessages = messages.reduce((acc, current) => {
+  const safeMessages = messages.map(redactSecrets);
+
+  const allMessages = safeMessages.reduce((acc, current) => {
     if (acc.endsWith('\n')) {
       return acc + current;
     }
@@ -135,8 +160,10 @@ export function setDebugLogCapture(handler: typeof captureDebugLog) {
 // Override the log function to also capture to debug logger
 
 function logWithDebugCapture(level: LogMessageLevel, scope: string | undefined, messages: any[]) {
-  // Call original log function (the one that does the actual console logging)
-  log(level, scope, messages);
+  const safeMessages = messages.map(redactSecrets);
 
-  captureDebugLog?.(level, scope, messages);
+  // Call original log function (the one that does the actual console logging)
+  log(level, scope, safeMessages);
+
+  captureDebugLog?.(level, scope, safeMessages);
 }

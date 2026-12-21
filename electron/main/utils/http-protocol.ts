@@ -59,21 +59,12 @@ export function registerHttpProtocol(serverBuild: Awaited<ReturnType<typeof load
 
       return result;
     } catch (err) {
-      console.log('Error handling request:', {
+      console.error('Error handling request:', {
         url: req.url,
-        error:
-          err instanceof Error
-            ? {
-                message: err.message,
-                stack: err.stack,
-                cause: err.cause,
-              }
-            : err,
+        message: err instanceof Error ? err.message : String(err),
       });
 
-      const error = err instanceof Error ? err : new Error(String(err));
-
-      return new Response(`Error handling request to ${req.url}: ${error.stack ?? error.message}`, {
+      return new Response('Internal server error', {
         status: 500,
         headers: { 'content-type': 'text/plain' },
       });

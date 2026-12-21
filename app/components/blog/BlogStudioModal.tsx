@@ -78,7 +78,14 @@ import {
   publishDraftToBlogger,
   publishDraftToWordPress,
 } from '~/lib/blog/blogExternalPublish';
-import { checkImageEngineStatusDetail, generateBlogImage, type ImageEngineStatus } from '~/lib/blog/blogImageService';
+import {
+  checkImageEngineStatusDetail,
+  generateBlogImage,
+  getPreferredImageEngineMode,
+  setPreferredImageEngineMode,
+  type ImageEngineMode,
+  type ImageEngineStatus,
+} from '~/lib/blog/blogImageService';
 import { analyzeBlogSeo } from '~/lib/blog/blogSeoAnalyzer';
 import {
   insertDraftIntoActiveBlogProject,
@@ -180,6 +187,7 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
   const [imageEngineEndpoint, setImageEngineEndpoint] = useState<string>('http://127.0.0.1:7865');
   const [imageEngineCheckedPath, setImageEngineCheckedPath] = useState<string | null | undefined>(undefined);
   const [imageEngineChecking, setImageEngineChecking] = useState<boolean>(false);
+  const [imageEngineMode, setImageEngineMode] = useState<ImageEngineMode>(() => getPreferredImageEngineMode());
   const [copiedFormat, setCopiedFormat] = useState<'md' | 'html' | 'blogger-html' | null>(null);
   const [isPublishing, setIsPublishing] = useState(false);
   const [showNonBlogPrompt, setShowNonBlogPrompt] = useState(false);
@@ -199,6 +207,12 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
   const [bloggerApiKey, setBloggerApiKey] = useState('');
   const [bloggerLabelsInput, setBloggerLabelsInput] = useState('');
   const [bloggerOAuthConfigured, setBloggerOAuthConfigured] = useState(false);
+  const [bloggerOAuthUsingCustomCredentials, setBloggerOAuthUsingCustomCredentials] = useState(false);
+  const [bloggerOAuthCallbackUrl, setBloggerOAuthCallbackUrl] = useState('');
+  const [bloggerOAuthSetupOpen, setBloggerOAuthSetupOpen] = useState(false);
+  const [bloggerClientIdInput, setBloggerClientIdInput] = useState('');
+  const [bloggerClientSecretInput, setBloggerClientSecretInput] = useState('');
+  const [bloggerOAuthConfigBusy, setBloggerOAuthConfigBusy] = useState(false);
   const [bloggerOAuthConnected, setBloggerOAuthConnected] = useState(false);
   const [bloggerHasRefreshToken, setBloggerHasRefreshToken] = useState(false);
   const [bloggerHasServerApiKey, setBloggerHasServerApiKey] = useState(false);
@@ -525,6 +539,11 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
     setShowNonBlogPrompt(false);
   }, [open, initialTopic]);
 
+  const handleImageEngineModeChange = useCallback((nextMode: ImageEngineMode) => {
+    const saved = setPreferredImageEngineMode(nextMode);
+    setImageEngineMode(saved);
+  }, []);
+
   const handleVerifyImageEngine = useCallback(async () => {
     if (imageEngineChecking) {
       return;
@@ -628,14 +647,22 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
 
       const data = (await response.json().catch(() => ({}))) as {
         configured?: boolean;
+        usingCustomCredentials?: boolean;
         hasApiKey?: boolean;
+        callbackUrl?: string;
         connected?: boolean;
         hasRefreshToken?: boolean;
         blogs?: Array<{ id: string; name: string; url: string }>;
       };
 
       setBloggerOAuthConfigured(Boolean(data.configured));
+      setBloggerOAuthUsingCustomCredentials(Boolean(data.usingCustomCredentials));
       setBloggerHasServerApiKey(Boolean(data.hasApiKey));
+
+      if (typeof data.callbackUrl === 'string' && data.callbackUrl) {
+        setBloggerOAuthCallbackUrl(data.callbackUrl);
+      }
+
       setBloggerOAuthConnected(Boolean(data.connected));
       setBloggerHasRefreshToken(Boolean(data.hasRefreshToken));
 
@@ -718,12 +745,25 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
         credentials: 'include',
       });
 
-      const data = (await response.json().catch(() => ({}))) as { url?: string; error?: string };
+      const data = (await response.json().catch(() => ({}))) as {
+        configured?: boolean;
+        callbackUrl?: string;
+        url?: string;
+        error?: string;
+      };
+
+      if (typeof data.callbackUrl === 'string' && data.callbackUrl) {
+        setBloggerOAuthCallbackUrl(data.callbackUrl);
+      }
 
       if (!response.ok || !data.url) {
+        if (data.configured === false) {
+          setBloggerOAuthSetupOpen(true);
+        }
+
         setBloggerError(
           data.error ||
-            'Google Blogger OAuth is not configured on the server yet. Paste an OAuth Access Token manually or configure GOOGLE_BLOGGER_CLIENT_ID.',
+            'Google Blogger OAuth credentials are not configured yet. Enter your Client ID & Client Secret in OAuth App Setup above, or paste a 1-hour OAuth Access Token below.',
         );
         setBloggerOAuthBusy(false);
 
@@ -751,6 +791,99 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
     } catch (error) {
       setBloggerOAuthBusy(false);
       setBloggerError(error instanceof Error ? error.message : 'Could not initiate Google Blogger OAuth.');
+    }
+  };
+
+  const handleSaveBloggerOAuthConfig = async () => {
+    const cleanClientId = bloggerClientIdInput.trim();
+    const cleanClientSecret = bloggerClientSecretInput.trim();
+
+    if (!cleanClientId || !cleanClientSecret) {
+      setBloggerError('Enter both your Google OAuth Client ID and Client Secret before saving.');
+
+      return;
+    }
+
+    setBloggerError(null);
+    setBloggerOAuthConfigBusy(true);
+
+    try {
+      const response = await fetch('/api/blog/blogger-oauth/config', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clientId: cleanClientId,
+          clientSecret: cleanClientSecret,
+          apiKey: bloggerApiKey.trim() || undefined,
+        }),
+      });
+      const data = (await response.json().catch(() => ({}))) as {
+        configured?: boolean;
+        usingCustomCredentials?: boolean;
+        hasApiKey?: boolean;
+        callbackUrl?: string;
+        error?: string;
+      };
+
+      if (!response.ok) {
+        setBloggerError(data.error || 'Could not save Google Blogger OAuth credentials.');
+
+        return;
+      }
+
+      setBloggerOAuthConfigured(Boolean(data.configured));
+      setBloggerOAuthUsingCustomCredentials(Boolean(data.usingCustomCredentials));
+      setBloggerHasServerApiKey(Boolean(data.hasApiKey));
+
+      if (typeof data.callbackUrl === 'string' && data.callbackUrl) {
+        setBloggerOAuthCallbackUrl(data.callbackUrl);
+      }
+
+      setBloggerClientSecretInput('');
+      setBloggerOAuthSetupOpen(false);
+      toast.success('Saved Google Blogger OAuth credentials! Click Connect Google Blogger to authorize.');
+    } catch (error) {
+      setBloggerError(error instanceof Error ? error.message : 'Failed to save Google Blogger OAuth credentials.');
+    } finally {
+      setBloggerOAuthConfigBusy(false);
+    }
+  };
+
+  const handleClearBloggerOAuthConfig = async () => {
+    setBloggerError(null);
+    setBloggerOAuthConfigBusy(true);
+
+    try {
+      const response = await fetch('/api/blog/blogger-oauth/config', {
+        method: 'DELETE',
+        credentials: 'include',
+      });
+      const data = (await response.json().catch(() => ({}))) as {
+        configured?: boolean;
+        usingCustomCredentials?: boolean;
+        hasApiKey?: boolean;
+        callbackUrl?: string;
+      };
+
+      setBloggerOAuthConfigured(Boolean(data.configured));
+      setBloggerOAuthUsingCustomCredentials(Boolean(data.usingCustomCredentials));
+      setBloggerHasServerApiKey(Boolean(data.hasApiKey));
+
+      if (typeof data.callbackUrl === 'string' && data.callbackUrl) {
+        setBloggerOAuthCallbackUrl(data.callbackUrl);
+      }
+
+      setBloggerOAuthConnected(false);
+      setBloggerHasRefreshToken(false);
+      setBloggerOAuthBlogs([]);
+      setBloggerClientIdInput('');
+      setBloggerClientSecretInput('');
+      toast.info('Cleared saved Blogger OAuth credentials.');
+    } catch (error) {
+      setBloggerError(error instanceof Error ? error.message : 'Failed to clear Blogger OAuth credentials.');
+    } finally {
+      setBloggerOAuthConfigBusy(false);
     }
   };
 
@@ -788,10 +921,23 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
     setBloggerLookupBusy(true);
 
     try {
-      const response = await fetch(`/api/blog/blogger-lookup?url=${encodeURIComponent(cleanUrl)}`, {
-        method: 'GET',
-        credentials: 'include',
-      });
+      const hasInlineCreds = Boolean(bloggerApiKey.trim() || bloggerToken.trim());
+
+      const response = hasInlineCreds
+        ? await fetch('/api/blog/blogger-lookup', {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              url: cleanUrl,
+              apiKey: bloggerApiKey.trim() || undefined,
+              accessToken: bloggerToken.trim() || undefined,
+            }),
+          })
+        : await fetch(`/api/blog/blogger-lookup?url=${encodeURIComponent(cleanUrl)}`, {
+            method: 'GET',
+            credentials: 'include',
+          });
       const data = (await response.json().catch(() => ({}))) as {
         id?: string;
         name?: string;
@@ -1585,6 +1731,7 @@ Output ONLY the revised snippet text inside "body". Do not wrap in quotes or add
         slug: articleSlug,
         style: 'editorial-photo',
         mode: 'cover',
+        engineMode: imageEngineMode,
         category: activeDraft.category,
         saveToProject: true,
       });
@@ -1596,9 +1743,10 @@ Output ONLY the revised snippet text inside "body". Do not wrap in quotes or add
       updateActiveDraft({ coverImage: result.dataUrl });
       setCoverImageLoading(false);
       toast.success(result.savedPath ? `Cover saved to ${result.savedPath}` : 'Cover image generated instantly.');
-    } catch {
+    } catch (error) {
       setCoverImageLoading(false);
       setCoverImageError(true);
+      toast.error(error instanceof Error ? error.message : 'Failed to generate cover image.');
     } finally {
       setAutoCoverBusy(false);
     }
@@ -1618,6 +1766,7 @@ Output ONLY the revised snippet text inside "body". Do not wrap in quotes or add
         slug: articleSlug,
         style: 'editorial-photo',
         mode: 'section',
+        engineMode: imageEngineMode,
         sectionIndex: secIdx,
         category: activeDraft.category,
         saveToProject: true,
@@ -1633,8 +1782,9 @@ Output ONLY the revised snippet text inside "body". Do not wrap in quotes or add
       });
       setSectionImageLoadState((prev) => ({ ...prev, [section.id]: 'loaded' }));
       toast.success(result.savedPath ? `Section image saved to ${result.savedPath}` : 'Section image generated.');
-    } catch {
+    } catch (error) {
       setSectionImageLoadState((prev) => ({ ...prev, [section.id]: 'error' }));
+      toast.error(error instanceof Error ? error.message : 'Failed to generate section image.');
     } finally {
       setSectionImageBusyId(null);
     }
@@ -1664,6 +1814,7 @@ Output ONLY the revised snippet text inside "body". Do not wrap in quotes or add
           slug: articleSlug,
           style: 'editorial-photo',
           mode: 'cover',
+          engineMode: imageEngineMode,
           category: activeDraft.category,
           saveToProject: true,
         });
@@ -1695,6 +1846,7 @@ Output ONLY the revised snippet text inside "body". Do not wrap in quotes or add
           slug: articleSlug,
           style: 'editorial-photo',
           mode: 'section',
+          engineMode: imageEngineMode,
           sectionIndex: i + 1,
           category: activeDraft.category,
           saveToProject: true,
@@ -1728,6 +1880,9 @@ Output ONLY the revised snippet text inside "body". Do not wrap in quotes or add
       } else {
         toast.info('Your cover and main sections already have images.');
       }
+    } catch (error) {
+      setCoverImageLoading(false);
+      toast.error(error instanceof Error ? error.message : 'Failed to generate article images.');
     } finally {
       setAutoFillImagesBusy(false);
     }
@@ -1829,6 +1984,17 @@ Output ONLY the revised snippet text inside "body". Do not wrap in quotes or add
                         className={imageEngineChecking ? 'animate-spin text-purple-300' : 'text-gray-400'}
                       />
                     </button>
+                    <select
+                      aria-label="Image generation mode"
+                      value={imageEngineMode}
+                      onChange={(e) => handleImageEngineModeChange(e.target.value as ImageEngineMode)}
+                      title="Choose whether blog images use Auto, Local AI Engine only, or HTML5 Canvas only"
+                      className="rounded-md border border-white/[0.12] bg-[#1B1536] px-2 py-0.5 text-[11px] font-medium text-gray-200 focus:border-purple-400/60 focus:outline-none cursor-pointer"
+                    >
+                      <option value="auto">Mode: Auto</option>
+                      <option value="local-engine">Mode: Local AI</option>
+                      <option value="canvas">Mode: HTML5 Canvas</option>
+                    </select>
                   </div>
                   <p className="text-[11px] text-gray-400 truncate">
                     Write SEO articles in {activeDraft.language} · Active Model:{' '}
@@ -3396,6 +3562,17 @@ Output ONLY the revised snippet text inside "body". Do not wrap in quotes or add
                       bloggerLabelsInput={bloggerLabelsInput}
                       setBloggerLabelsInput={setBloggerLabelsInput}
                       bloggerOAuthConfigured={bloggerOAuthConfigured}
+                      bloggerOAuthUsingCustomCredentials={bloggerOAuthUsingCustomCredentials}
+                      bloggerOAuthCallbackUrl={bloggerOAuthCallbackUrl}
+                      bloggerOAuthSetupOpen={bloggerOAuthSetupOpen}
+                      setBloggerOAuthSetupOpen={setBloggerOAuthSetupOpen}
+                      bloggerClientIdInput={bloggerClientIdInput}
+                      setBloggerClientIdInput={setBloggerClientIdInput}
+                      bloggerClientSecretInput={bloggerClientSecretInput}
+                      setBloggerClientSecretInput={setBloggerClientSecretInput}
+                      bloggerOAuthConfigBusy={bloggerOAuthConfigBusy}
+                      onSaveBloggerOAuthConfig={() => void handleSaveBloggerOAuthConfig()}
+                      onClearBloggerOAuthConfig={() => void handleClearBloggerOAuthConfig()}
                       bloggerOAuthConnected={bloggerOAuthConnected}
                       bloggerHasRefreshToken={bloggerHasRefreshToken}
                       bloggerOAuthBlogs={bloggerOAuthBlogs}
@@ -3473,6 +3650,8 @@ Output ONLY the revised snippet text inside "body". Do not wrap in quotes or add
                       : imagePickerTarget.heading.trim() || activeDraft.title.trim() || activeDraft.topic.trim()
                   }
                   sectionLabel={imagePickerTarget.mode === 'section' ? imagePickerTarget.heading : undefined}
+                  engineMode={imageEngineMode}
+                  onEngineModeChange={handleImageEngineModeChange}
                   onClose={() => setImagePickerTarget(null)}
                   onSelect={handleImagePickerSelect}
                 />

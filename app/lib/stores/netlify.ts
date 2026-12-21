@@ -4,61 +4,76 @@ import { logStore } from './logs';
 import { fetchNetlify } from '~/lib/services/netlifyApi';
 import type { NetlifyConnection, NetlifyConnectionState, NetlifyUser } from '~/types/netlify';
 
-// Initialize with stored connection or environment variable
+// Initialize with stored connection (server-side env tokens are resolved via /api/netlify-user, never client JS).
 const storedConnection = typeof window !== 'undefined' ? localStorage.getItem('netlify_connection') : null;
-const envToken = import.meta.env.VITE_NETLIFY_ACCESS_TOKEN;
-console.log('Netlify store: envToken loaded:', envToken ? '[TOKEN_EXISTS]' : '[NO_TOKEN]');
 
-// If we have an environment token but no stored connection, initialize with the env token
-const initialConnection: NetlifyConnectionState = storedConnection
-  ? JSON.parse(storedConnection)
-  : {
-      user: null,
-      token: envToken || '',
-      stats: undefined,
-    };
+function loadInitialNetlifyConnection(): NetlifyConnectionState {
+  if (storedConnection) {
+    try {
+      return JSON.parse(storedConnection) as NetlifyConnectionState;
+    } catch {
+      if (typeof window !== 'undefined') {
+        localStorage.removeItem('netlify_connection');
+      }
+    }
+  }
+
+  return {
+    user: null,
+    token: '',
+    stats: undefined,
+  };
+}
+
+const initialConnection: NetlifyConnectionState = loadInitialNetlifyConnection();
 
 export const netlifyConnection = atom<NetlifyConnectionState>(initialConnection);
 export const isConnecting = atom<boolean>(false);
 export const isFetchingStats = atom<boolean>(false);
 
-// Function to initialize Netlify connection with environment token
+// Function to initialize Netlify connection via server-side API (no secret bundled into client JS)
 export async function initializeNetlifyConnection() {
   const currentState = netlifyConnection.get();
 
-  // If we already have a connection or no token, don't try to connect
-  if (currentState.user || !envToken) {
-    console.log('Netlify: Skipping auto-connect - user exists or no env token');
+  if (currentState.user) {
     return;
   }
-
-  console.log('Netlify: Attempting auto-connection with env token');
 
   try {
     isConnecting.set(true);
 
-    const response = await fetchNetlify(envToken, '/user');
+    const response = await fetch('/api/netlify-user');
 
     if (!response.ok) {
-      throw new Error(`Failed to connect to Netlify: ${response.statusText}`);
+      return;
     }
 
     const userData = await response.json();
 
-    // Update the connection state
     const connectionData: Partial<NetlifyConnection> = {
       user: userData as NetlifyUser,
-      token: envToken,
+      token: '',
     };
 
-    // Store in localStorage for persistence
-    localStorage.setItem('netlify_connection', JSON.stringify(connectionData));
-
-    // Update the store
     updateNetlifyConnection(connectionData);
 
-    // Fetch initial stats
-    await fetchNetlifyStats(envToken);
+    const sitesResponse = await fetch('/api/netlify-user', {
+      method: 'POST',
+      body: new URLSearchParams({ action: 'get_sites' }),
+    });
+
+    if (sitesResponse.ok) {
+      const sitesData = (await sitesResponse.json()) as { sites?: any[]; totalSites?: number };
+      const sites = sitesData.sites || [];
+      updateNetlifyConnection({
+        ...netlifyConnection.get(),
+        stats: {
+          sites,
+          totalSites: sitesData.totalSites ?? sites.length,
+          lastUpdated: new Date().toISOString(),
+        },
+      });
+    }
   } catch (error) {
     console.error('Error initializing Netlify connection:', error);
     logStore.logError('Failed to initialize Netlify connection', { error });

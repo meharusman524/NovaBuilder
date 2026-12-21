@@ -21,7 +21,6 @@ if (process.platform === 'win32') {
   app.setAppUserModelId('com.novabuilder.app');
 }
 
-console.debug('main: import.meta.env:', import.meta.env);
 console.log('main: isDev:', isDev);
 console.log('NODE_ENV:', global.process.env.NODE_ENV);
 console.log('isPackaged:', app.isPackaged);
@@ -69,6 +68,18 @@ const keys: Parameters<typeof app.getPath>[number][] = ['home', 'appData', 'user
 keys.forEach((key) => console.log(`${key}:`, app.getPath(key)));
 console.log('start whenReady');
 
+function isTrustedOrigin(rawUrl: string | undefined, trustedOrigin: string): boolean {
+  if (!rawUrl) {
+    return false;
+  }
+
+  try {
+    return new URL(rawUrl).origin === trustedOrigin;
+  } catch {
+    return false;
+  }
+}
+
 declare global {
   // eslint-disable-next-line @typescript-eslint/naming-convention
   var __electron__: typeof electron;
@@ -77,15 +88,6 @@ declare global {
 (async () => {
   await app.whenReady();
   console.log('App is ready');
-
-  // Allow microphone/media permissions for voice input in Electron
-  session.defaultSession.setPermissionCheckHandler((_webContents, permission) => {
-    return permission === 'media';
-  });
-
-  session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
-    callback(permission === 'media');
-  });
 
   // Load any existing cookies from ElectronStore, set as cookie
   await initCookies();
@@ -110,6 +112,29 @@ declare global {
       })()
     : `http://localhost:${DEFAULT_PORT}`);
 
+  const trustedOrigin = new URL(rendererURL).origin;
+
+  // Restrict microphone/media permissions strictly to the trusted application origin
+  session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) => {
+    if (permission !== 'media') {
+      return false;
+    }
+
+    const originCandidate = requestingOrigin || webContents?.getURL();
+
+    return isTrustedOrigin(originCandidate, trustedOrigin);
+  });
+
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    if (permission !== 'media') {
+      callback(false);
+      return;
+    }
+
+    const originCandidate = details?.requestingUrl || webContents?.getURL();
+    callback(isTrustedOrigin(originCandidate, trustedOrigin));
+  });
+
   console.log('Using renderer URL:', rendererURL);
 
   const win = await createWindow(rendererURL);
@@ -122,18 +147,38 @@ declare global {
 
   console.log('end whenReady');
 
-  return win;
+  return { win, trustedOrigin };
 })()
-  .then((win) => {
-    // IPC samples : send and recieve.
+  .then(({ win, trustedOrigin }) => {
     let count = 0;
-    setInterval(() => win.webContents.send('ping', `hello from main! ${count++}`), 60 * 1000);
-    ipcMain.handle('ipcTest', (event, ...args) => console.log('ipc: renderer -> main', { event, ...args }));
+    const pingTimer = setInterval(() => {
+      if (win.isDestroyed() || win.webContents.isDestroyed()) {
+        clearInterval(pingTimer);
+        return;
+      }
 
-    return win;
+      win.webContents.send('ping', `hello from main! ${count++}`);
+    }, 60 * 1000);
+
+    win.on('closed', () => {
+      clearInterval(pingTimer);
+    });
+
+    ipcMain.removeHandler('ipcTest');
+    ipcMain.handle('ipcTest', (event, ...args) => {
+      const senderUrl = event.senderFrame?.url || event.sender.getURL();
+
+      if (!isTrustedOrigin(senderUrl, trustedOrigin)) {
+        throw new Error('Unauthorized IPC sender');
+      }
+
+      console.log('ipc: renderer -> main', { argCount: args.length });
+    });
+
+    return { win, trustedOrigin };
   })
-  .then((win) => {
-    setupImageEngine(win);
+  .then(({ win, trustedOrigin }) => {
+    setupImageEngine(win, trustedOrigin);
     return setupMenu(win);
   });
 
@@ -143,5 +188,8 @@ app.on('window-all-closed', () => {
   }
 });
 
-reloadOnChange();
+if (isDev) {
+  reloadOnChange();
+}
+
 setupAutoUpdater();

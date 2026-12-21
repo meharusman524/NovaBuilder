@@ -8,7 +8,7 @@ import {
 } from '~/lib/.server/blog/bloggerOAuth';
 
 export async function loader({ request, context }: LoaderFunctionArgs) {
-  const env = getBloggerEnv(context?.cloudflare?.env as unknown as Record<string, unknown> | undefined);
+  const env = getBloggerEnv(context?.cloudflare?.env as unknown as Record<string, unknown> | undefined, request);
   const callbackUrl = getBloggerRedirectUri(env.appUrl);
   const { sessionId } = readBloggerCookies(request);
 
@@ -16,6 +16,7 @@ export async function loader({ request, context }: LoaderFunctionArgs) {
     return Response.json(
       {
         configured: env.configured,
+        usingCustomCredentials: env.usingCustomCredentials,
         hasApiKey: Boolean(env.apiKey),
         callbackUrl,
         connected: false,
@@ -35,6 +36,7 @@ export async function loader({ request, context }: LoaderFunctionArgs) {
     return Response.json(
       {
         configured: env.configured,
+        usingCustomCredentials: env.usingCustomCredentials,
         hasApiKey: Boolean(env.apiKey),
         callbackUrl,
         connected: false,
@@ -50,6 +52,7 @@ export async function loader({ request, context }: LoaderFunctionArgs) {
   return Response.json(
     {
       configured: env.configured,
+      usingCustomCredentials: env.usingCustomCredentials,
       hasApiKey: Boolean(env.apiKey),
       callbackUrl,
       connected: true,

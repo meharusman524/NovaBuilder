@@ -11,8 +11,10 @@ async function githubUserLoader({ request, context }: { request: Request; contex
     const githubToken =
       apiKeys.GITHUB_API_KEY ||
       apiKeys.VITE_GITHUB_ACCESS_TOKEN ||
+      context?.cloudflare?.env?.GITHUB_ACCESS_TOKEN ||
       context?.cloudflare?.env?.GITHUB_TOKEN ||
       context?.cloudflare?.env?.VITE_GITHUB_ACCESS_TOKEN ||
+      process.env.GITHUB_ACCESS_TOKEN ||
       process.env.GITHUB_TOKEN ||
       process.env.VITE_GITHUB_ACCESS_TOKEN;
 
@@ -101,8 +103,10 @@ async function githubUserAction({ request, context }: { request: Request; contex
     const githubToken =
       apiKeys.GITHUB_API_KEY ||
       apiKeys.VITE_GITHUB_ACCESS_TOKEN ||
+      context?.cloudflare?.env?.GITHUB_ACCESS_TOKEN ||
       context?.cloudflare?.env?.GITHUB_TOKEN ||
       context?.cloudflare?.env?.VITE_GITHUB_ACCESS_TOKEN ||
+      process.env.GITHUB_ACCESS_TOKEN ||
       process.env.GITHUB_TOKEN ||
       process.env.VITE_GITHUB_ACCESS_TOKEN;
 
@@ -156,18 +160,23 @@ async function githubUserAction({ request, context }: { request: Request; contex
     }
 
     if (action === 'get_branches') {
-      if (!repoFullName) {
-        return Response.json({ error: 'Repository name is required' }, { status: 400 });
+      if (!repoFullName || !/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(repoFullName)) {
+        return Response.json({ error: 'Valid repository name (owner/repo) is required' }, { status: 400 });
       }
 
+      const [owner, repo] = repoFullName.split('/');
+
       // Fetch repository branches
-      const response = await fetch(`https://api.github.com/repos/${repoFullName}/branches`, {
-        headers: {
-          Accept: 'application/vnd.github.v3+json',
-          Authorization: `Bearer ${githubToken}`,
-          'User-Agent': 'NovaBuilder-app',
+      const response = await fetch(
+        `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches`,
+        {
+          headers: {
+            Accept: 'application/vnd.github.v3+json',
+            Authorization: `Bearer ${githubToken}`,
+            'User-Agent': 'NovaBuilder-app',
+          },
         },
-      });
+      );
 
       if (!response.ok) {
         throw new Error(`GitHub API error: ${response.status}`);
@@ -195,10 +204,7 @@ async function githubUserAction({ request, context }: { request: Request; contex
     }
 
     if (action === 'get_token') {
-      // Return the GitHub token for git authentication
-      return Response.json({
-        token: githubToken,
-      });
+      return Response.json({ error: 'Direct token retrieval is disabled for security' }, { status: 403 });
     }
 
     if (action === 'search_repos') {

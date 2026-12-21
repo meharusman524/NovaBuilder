@@ -123,7 +123,7 @@ export async function activateConnector(connector: ConnectorActivationId, entere
     }
 
     case 'supabase': {
-      const token = apiKey || supabaseConnection.get().token || import.meta.env?.VITE_SUPABASE_ACCESS_TOKEN;
+      const token = apiKey || supabaseConnection.get().token;
 
       if (!token) {
         if (!(await checkSupabaseServerCredential())) {

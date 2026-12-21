@@ -5,6 +5,7 @@ import {
   createBloggerOAuthState,
   getBloggerEnv,
   getBloggerRedirectUri,
+  readBloggerCookies,
 } from '~/lib/.server/blog/bloggerOAuth';
 
 export async function loader({ request, context }: LoaderFunctionArgs) {
@@ -12,22 +13,24 @@ export async function loader({ request, context }: LoaderFunctionArgs) {
     return Response.json({ error: 'Method not allowed' }, { status: 405 });
   }
 
-  const env = getBloggerEnv(context?.cloudflare?.env as unknown as Record<string, unknown> | undefined);
+  const env = getBloggerEnv(context?.cloudflare?.env as unknown as Record<string, unknown> | undefined, request);
   const callbackUrl = getBloggerRedirectUri(env.appUrl);
 
   if (!env.configured) {
     return Response.json(
       {
         configured: false,
+        usingCustomCredentials: false,
         callbackUrl,
         error:
-          'Google Blogger OAuth credentials (GOOGLE_BLOGGER_CLIENT_ID and GOOGLE_BLOGGER_CLIENT_SECRET) are not configured in Settings > Secrets yet.',
+          'Google Blogger OAuth credentials are not configured yet. Open "OAuth App Setup" in the Upload to Blogger panel to enter your Google Cloud Client ID & Client Secret, or paste a 1-hour Access Token below.',
       },
       { status: 400 },
     );
   }
 
-  const { state, nonce } = createBloggerOAuthState();
+  const { configId } = readBloggerCookies(request);
+  const { state, nonce } = createBloggerOAuthState(configId);
 
   const params = new URLSearchParams({
     client_id: env.clientId,
@@ -49,6 +52,7 @@ export async function loader({ request, context }: LoaderFunctionArgs) {
   return new Response(
     JSON.stringify({
       configured: true,
+      usingCustomCredentials: env.usingCustomCredentials,
       callbackUrl,
       url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`,
     }),

@@ -1,4 +1,3 @@
-/* eslint-disable consistent-return */
 /**
  * Syntax Highlighting Worker
  * Moves expensive syntax highlighting off the main thread
@@ -7,31 +6,20 @@
  * Expected impact: 40-60% reduction in main thread blocking time
  */
 
-import { createHighlighter, type Highlighter, type BundledLanguage, type BundledTheme } from 'shiki';
+import type { BundledLanguage, BundledTheme } from 'shiki';
+import {
+  createAppHighlighter,
+  isSupportedShikiLanguage,
+  isSupportedShikiTheme,
+  type AppBundledTheme,
+  type AppHighlighter,
+} from '~/utils/shiki-highlighter';
 
-let highlighter: Highlighter | null = null;
-let isInitializing = false;
-let initQueue: Array<() => void> = [];
+let highlighter: AppHighlighter | null = null;
+let initPromise: Promise<AppHighlighter> | null = null;
 
-// Most commonly used languages - load these by default
-const DEFAULT_LANGUAGES: BundledLanguage[] = [
-  'javascript',
-  'typescript',
-  'jsx',
-  'tsx',
-  'python',
-  'html',
-  'css',
-  'json',
-  'markdown',
-  'bash',
-  'shell',
-  'sql',
-  'yaml',
-];
-
-// Default themes
-const DEFAULT_THEMES: BundledTheme[] = ['dark-plus', 'light-plus'];
+// Default themes loaded up front; languages load lazily on demand so cold start stays fast.
+const DEFAULT_THEMES: AppBundledTheme[] = ['dark-plus', 'light-plus'];
 
 interface HighlightRequest {
   id: string;
@@ -47,36 +35,31 @@ interface HighlightResponse {
 }
 
 /**
- * Initialize the highlighter
+ * Initialize the highlighter once, sharing the in-flight promise across callers
+ * and resetting it if initialization fails so future requests never deadlock.
  */
-async function initHighlighter(): Promise<void> {
+async function initHighlighter(): Promise<AppHighlighter> {
   if (highlighter) {
-    return;
+    return highlighter;
   }
 
-  if (isInitializing) {
-    return new Promise((resolve) => {
-      initQueue.push(resolve);
-    });
-  }
-
-  isInitializing = true;
-
-  try {
-    highlighter = await createHighlighter({
+  if (!initPromise) {
+    initPromise = createAppHighlighter({
       themes: DEFAULT_THEMES,
-      langs: DEFAULT_LANGUAGES,
-    });
-
-    // Notify all waiting requests
-    initQueue.forEach((resolve) => resolve());
-    initQueue = [];
-  } catch (error) {
-    console.error('Failed to initialize highlighter:', error);
-    throw error;
-  } finally {
-    isInitializing = false;
+      langs: [],
+    })
+      .then((created) => {
+        highlighter = created;
+        return created;
+      })
+      .catch((error) => {
+        initPromise = null;
+        console.warn('Failed to initialize highlighter:', error);
+        throw error;
+      });
   }
+
+  return initPromise;
 }
 
 /**
@@ -87,35 +70,53 @@ async function highlightCode(
   language: BundledLanguage,
   theme: BundledTheme = 'dark-plus',
 ): Promise<string> {
-  if (!highlighter) {
-    await initHighlighter();
-  }
+  let activeHighlighter: AppHighlighter;
 
-  if (!highlighter) {
-    throw new Error('Highlighter not initialized');
+  try {
+    activeHighlighter = await initHighlighter();
+  } catch {
+    return `<pre class="shiki" style="background-color:var(--shiki-bg,#1e1e1e);color:var(--shiki-fg,#d4d4d4);padding:1em;border-radius:0.5em;overflow-x:auto"><code>${escapeHtml(code)}</code></pre>`;
   }
 
   try {
+    const normalizedLang = String(language || 'plaintext').toLowerCase();
+    const targetTheme: AppBundledTheme = isSupportedShikiTheme(theme) ? theme : 'dark-plus';
+
+    const loadedThemes = activeHighlighter.getLoadedThemes();
+
+    if (!loadedThemes.includes(targetTheme)) {
+      await activeHighlighter.loadTheme(targetTheme);
+    }
+
+    if (
+      normalizedLang === 'plaintext' ||
+      normalizedLang === 'text' ||
+      normalizedLang === 'txt' ||
+      normalizedLang === 'plain'
+    ) {
+      return activeHighlighter.codeToHtml(code, {
+        lang: 'plaintext',
+        theme: targetTheme,
+      });
+    }
+
+    if (!isSupportedShikiLanguage(normalizedLang)) {
+      return `<pre class="shiki" style="background-color:var(--shiki-bg,#1e1e1e);color:var(--shiki-fg,#d4d4d4);padding:1em;border-radius:0.5em;overflow-x:auto"><code>${escapeHtml(code)}</code></pre>`;
+    }
+
     // Ensure the language is loaded
-    const loadedLanguages = highlighter.getLoadedLanguages();
+    const loadedLanguages = activeHighlighter.getLoadedLanguages();
 
-    if (!loadedLanguages.includes(language)) {
-      await highlighter.loadLanguage(language);
+    if (!loadedLanguages.includes(normalizedLang)) {
+      await activeHighlighter.loadLanguage(normalizedLang);
     }
 
-    // Ensure the theme is loaded
-    const loadedThemes = highlighter.getLoadedThemes();
-
-    if (!loadedThemes.includes(theme)) {
-      await highlighter.loadTheme(theme);
-    }
-
-    return highlighter.codeToHtml(code, {
-      lang: language,
-      theme,
+    return activeHighlighter.codeToHtml(code, {
+      lang: normalizedLang,
+      theme: targetTheme,
     });
   } catch (error) {
-    console.error('Failed to highlight code:', error);
+    console.warn('Failed to highlight code:', error);
 
     // Fallback to plain code
     return `<pre><code>${escapeHtml(code)}</code></pre>`;

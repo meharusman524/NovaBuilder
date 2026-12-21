@@ -216,14 +216,14 @@ describe('Blog Studio analytics store', () => {
 
     const matches = matchBloggerPostsToDrafts(
       [
-        { id: 'p-1', title: 'Post One', url: 'https://other.example/1', status: 'LIVE', labels: [], repliesCount: 3 },
+        { id: 'p-1', title: 'Post One', url: 'https://other.example/1', status: 'LIVE', labels: [], commentCount: 3 },
         {
           id: 'p-2',
           title: 'Post Two',
           url: 'https://a.blogspot.com/two',
           status: 'LIVE',
           labels: [],
-          repliesCount: 0,
+          commentCount: 0,
         },
         {
           id: 'p-3',
@@ -231,7 +231,7 @@ describe('Blog Studio analytics store', () => {
           url: 'https://a.blogspot.com/3',
           status: 'DRAFT',
           labels: [],
-          repliesCount: 1,
+          commentCount: 1,
         },
         {
           id: 'p-4',
@@ -239,7 +239,7 @@ describe('Blog Studio analytics store', () => {
           url: 'https://a.blogspot.com/4',
           status: 'LIVE',
           labels: [],
-          repliesCount: 0,
+          commentCount: 0,
         },
       ],
       [byIdDraft, byUrlDraft, byTitleDraft],

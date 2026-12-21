@@ -2,6 +2,8 @@ export type BlogImageStyle = 'editorial-photo' | 'minimal-illustration' | 'tech-
 
 export type ImageEngineStatus = 'ready' | 'optimizing' | 'standard';
 
+export type ImageEngineMode = 'auto' | 'local-engine' | 'canvas';
+
 export interface BlogImageStyleMeta {
   id: BlogImageStyle;
   label: string;

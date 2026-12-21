@@ -15,17 +15,30 @@ export async function action({ request }: ActionFunctionArgs) {
   }
 
   try {
-    const { projectId, query } = (await request.json()) as any;
-    logger.debug('Executing query:', { projectId, query });
+    const { projectId, query } = (await request.json()) as { projectId?: unknown; query?: unknown };
+    const safeProjectId = typeof projectId === 'string' ? projectId.trim() : '';
 
-    const response = await fetch(`https://api.supabase.com/v1/projects/${projectId}/database/query`, {
-      method: 'POST',
-      headers: {
-        Authorization: authHeader,
-        'Content-Type': 'application/json',
+    if (!safeProjectId || !/^[A-Za-z0-9-]+$/.test(safeProjectId)) {
+      return Response.json({ error: { message: 'Valid Project ID is required' } }, { status: 400 });
+    }
+
+    if (typeof query !== 'string' || !query.trim()) {
+      return Response.json({ error: { message: 'SQL query is required' } }, { status: 400 });
+    }
+
+    logger.debug('Executing query for project:', safeProjectId);
+
+    const response = await fetch(
+      `https://api.supabase.com/v1/projects/${encodeURIComponent(safeProjectId)}/database/query`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: authHeader,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ query }),
       },
-      body: JSON.stringify({ query }),
-    });
+    );
 
     if (!response.ok) {
       const errorText = await response.text();
@@ -79,7 +92,6 @@ export async function action({ request }: ActionFunctionArgs) {
       JSON.stringify({
         error: {
           message: error instanceof Error ? error.message : 'Query execution failed',
-          stack: error instanceof Error ? error.stack : undefined,
         },
       }),
       {

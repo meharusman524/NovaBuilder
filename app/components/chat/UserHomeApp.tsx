@@ -58,6 +58,7 @@ import {
 import { providerHealthStore } from '~/lib/services/providerHealthClient';
 import { chatStore } from '~/lib/stores/chat';
 import { DEFAULT_AVATAR, profileStore } from '~/lib/stores/profile';
+import { requestCloseProject } from '~/lib/stores/projectExitGuard';
 import { LOCAL_PROVIDERS, providersStore, updateProviderSettings } from '~/lib/stores/settings';
 import { initSidebarPreference, setSidebarOpen, sidebarOpenStore } from '~/lib/stores/sidebar';
 import { workbenchStore } from '~/lib/stores/workbench';
@@ -541,15 +542,17 @@ export default function UserHomeApp({
   };
 
   const handleNewProject = () => {
-    setPrompt('');
-    setUploadedFiles?.([]);
-    setImageDataList?.([]);
-    setActiveTab('Build App');
-    setChatMode?.('build');
-    setAgentMode?.(false);
-    chatStore.setKey('started', false);
-    navigate('/');
-    triggerToast('Started a clean new workspace');
+    requestCloseProject(() => {
+      setPrompt('');
+      setUploadedFiles?.([]);
+      setImageDataList?.([]);
+      setActiveTab('Build App');
+      setChatMode?.('build');
+      setAgentMode?.(false);
+      chatStore.setKey('started', false);
+      navigate('/');
+      triggerToast('Started a clean new workspace');
+    });
   };
 
   const removeAttachment = (indexToRemove: number) => {
@@ -757,8 +760,10 @@ export default function UserHomeApp({
       name: 'Home',
       icon: Home,
       action: () => {
-        chatStore.setKey('started', false);
-        navigate('/');
+        requestCloseProject(() => {
+          chatStore.setKey('started', false);
+          navigate('/');
+        });
       },
     },
     {

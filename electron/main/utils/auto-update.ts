@@ -52,13 +52,9 @@ export async function setupAutoUpdater() {
     logger.info('Update not available.');
   });
 
-  /*
-   * Uncomment this before we have any published updates on github releases.
-   * autoUpdater.on('error', (err) => {
-   *   logger.error('Error in auto-updater:', err);
-   *   dialog.showErrorBox('Error: ', err.message);
-   * });
-   */
+  autoUpdater.on('error', (err) => {
+    logger.error('Error in auto-updater:', err instanceof Error ? err.message : String(err));
+  });
 
   autoUpdater.on('download-progress', (progressObj) => {
     logger.info('Download progress:', progressObj);
@@ -91,7 +87,7 @@ export async function setupAutoUpdater() {
   }
 
   // Set up periodic update checks (every 4 hours)
-  setInterval(
+  const updateTimer = setInterval(
     () => {
       autoUpdater.checkForUpdates().catch((err) => {
         logger.error('Periodic update check failed:', err);
@@ -99,6 +95,10 @@ export async function setupAutoUpdater() {
     },
     4 * 60 * 60 * 1000,
   );
+
+  app.on('before-quit', () => {
+    clearInterval(updateTimer);
+  });
 }
 
 function formatUpdateDownloadedEvent(event: UpdateDownloadedEvent): string {

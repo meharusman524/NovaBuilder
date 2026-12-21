@@ -1,7 +1,6 @@
 import { useStore } from '@nanostores/react';
 import { diffLines, type Change } from 'diff';
 import { memo, useMemo, useState, useEffect, useCallback } from 'react';
-import { createHighlighter } from 'shiki';
 import { processChanges, type DiffBlock } from './diff-model';
 import type { EditorDocument } from '~/components/editor/codemirror/CodeMirrorEditor';
 import { sanitizeCodeHtml } from '~/lib/security/sanitize';
@@ -13,6 +12,7 @@ import type { FileHistory } from '~/types/actions';
 import { getThemeMode } from '~/types/theme';
 import { diffFiles, extractRelativePath } from '~/utils/diff';
 import { getLanguageFromFilename } from '~/utils/getLanguageFromExtension';
+import { createAppHighlighter } from '~/utils/shiki-highlighter';
 
 interface CodeComparisonProps {
   beforeCode: string;
@@ -306,7 +306,7 @@ const getSharedHighlighter = async () => {
     return highlighterPromise;
   }
 
-  highlighterPromise = createHighlighter({
+  highlighterPromise = createAppHighlighter({
     themes: ['github-dark', 'github-light'],
     langs: [
       'typescript',
@@ -325,7 +325,8 @@ const getSharedHighlighter = async () => {
       'go',
       'ruby',
       'rust',
-      'plaintext',
+      'swift',
+      'bash',
     ],
   });
 

@@ -9,8 +9,11 @@ async function supabaseUserLoader({ request, context }: { request: Request; cont
 
     // Try to get Supabase token from various sources
     const supabaseToken =
+      apiKeys.SUPABASE_ACCESS_TOKEN ||
       apiKeys.VITE_SUPABASE_ACCESS_TOKEN ||
+      context?.cloudflare?.env?.SUPABASE_ACCESS_TOKEN ||
       context?.cloudflare?.env?.VITE_SUPABASE_ACCESS_TOKEN ||
+      process.env.SUPABASE_ACCESS_TOKEN ||
       process.env.VITE_SUPABASE_ACCESS_TOKEN;
 
     if (!supabaseToken) {
@@ -91,8 +94,11 @@ async function supabaseUserAction({ request, context }: { request: Request; cont
 
     // Try to get Supabase token from various sources
     const supabaseToken =
+      apiKeys.SUPABASE_ACCESS_TOKEN ||
       apiKeys.VITE_SUPABASE_ACCESS_TOKEN ||
+      context?.cloudflare?.env?.SUPABASE_ACCESS_TOKEN ||
       context?.cloudflare?.env?.VITE_SUPABASE_ACCESS_TOKEN ||
+      process.env.SUPABASE_ACCESS_TOKEN ||
       process.env.VITE_SUPABASE_ACCESS_TOKEN;
 
     if (!supabaseToken) {
@@ -148,14 +154,14 @@ async function supabaseUserAction({ request, context }: { request: Request; cont
     }
 
     if (action === 'get_api_keys') {
-      const projectId = formData.get('projectId');
+      const projectId = String(formData.get('projectId') || '').trim();
 
-      if (!projectId) {
-        return Response.json({ error: 'Project ID is required' }, { status: 400 });
+      if (!projectId || !/^[A-Za-z0-9-]+$/.test(projectId)) {
+        return Response.json({ error: 'Valid Project ID is required' }, { status: 400 });
       }
 
       // Fetch project API keys
-      const response = await fetch(`https://api.supabase.com/v1/projects/${projectId}/api-keys`, {
+      const response = await fetch(`https://api.supabase.com/v1/projects/${encodeURIComponent(projectId)}/api-keys`, {
         headers: {
           Authorization: `Bearer ${supabaseToken}`,
           'User-Agent': 'NovaBuilder-app',

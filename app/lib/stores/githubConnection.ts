@@ -5,13 +5,12 @@ import { logStore } from '~/lib/stores/logs';
 import type { GitHubConnectionState } from '~/types/GitHub';
 import { calculateStatsSummary } from '~/utils/githubStats';
 
-// Auto-connect using environment variable
-const envToken = import.meta.env?.VITE_GITHUB_ACCESS_TOKEN;
+// Server-side GitHub credentials are resolved via /api/github-user and never bundled into client JS.
 const envTokenType = import.meta.env?.VITE_GITHUB_TOKEN_TYPE;
 
 const githubConnectionAtom = atom<GitHubConnectionState>({
   user: null,
-  token: envToken || '',
+  token: '',
   metadata: {
     tokenType:
       envTokenType === 'classic' || envTokenType === 'fine-grained'

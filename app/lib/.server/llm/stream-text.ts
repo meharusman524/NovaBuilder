@@ -568,7 +568,9 @@ export async function streamText(props: {
   const resolvedSystemPrompt = useLocalOllamaSystemPrompt
     ? chatMode === 'discuss'
       ? OLLAMA_LOCAL_CHAT_PROMPT
-      : OLLAMA_LOCAL_SYSTEM_PROMPT
+      : [OLLAMA_LOCAL_SYSTEM_PROMPT, additionalSystemInstructions]
+          .filter((instruction): instruction is string => typeof instruction === 'string' && instruction.length > 0)
+          .join('\n\n')
     : [chatMode === 'build' ? systemPrompt : discussPrompt(), additionalSystemInstructions]
         .filter((instruction): instruction is string => typeof instruction === 'string' && instruction.length > 0)
         .join('\n\n');

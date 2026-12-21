@@ -60,9 +60,9 @@ npmRebuild: false
 
 publish:
   provider: github
-  owner: novabuilder
-  repo: novabuilder
-  private: true
+  owner: meharusman524
+  repo: NovaBuilder
+  private: false
   releaseType: release
 
 electronDownload:

@@ -405,11 +405,48 @@ export const Workbench = memo(
     const handleSyncFiles = useCallback(async () => {
       setIsSyncing(true);
 
+      const fallbackToZip = async (message: string) => {
+        await workbenchStore.downloadZip();
+        toast.info(message);
+      };
+
       try {
+        let isCrossOriginFrame = false;
+
+        if (typeof window !== 'undefined' && window.self !== window.top) {
+          try {
+            void window.top?.location.href;
+          } catch {
+            isCrossOriginFrame = true;
+          }
+        }
+
+        if (typeof window === 'undefined' || typeof window.showDirectoryPicker !== 'function' || isCrossOriginFrame) {
+          await fallbackToZip('Folder sync is unavailable in embedded previews. Downloaded project ZIP instead.');
+          return;
+        }
+
         const directoryHandle = await window.showDirectoryPicker();
         await workbenchStore.syncFiles(directoryHandle);
         toast.success('Files synced successfully');
       } catch (error) {
+        if (error instanceof DOMException && error.name === 'AbortError') {
+          return;
+        }
+
+        if (error instanceof DOMException && error.name === 'SecurityError') {
+          try {
+            await fallbackToZip('Folder sync is blocked in this frame. Downloaded project ZIP instead.');
+
+            return;
+          } catch (zipError) {
+            console.error('Error downloading ZIP fallback:', zipError);
+            toast.error('Failed to sync files');
+
+            return;
+          }
+        }
+
         console.error('Error syncing files:', error);
         toast.error('Failed to sync files');
       } finally {

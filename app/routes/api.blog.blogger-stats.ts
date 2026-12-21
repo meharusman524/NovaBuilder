@@ -68,7 +68,7 @@ export async function action({ request, context }: ActionFunctionArgs) {
       throw new ValidationError('Enter a valid Blogger Blog ID before syncing Blogger stats.');
     }
 
-    const env = getBloggerEnv(context?.cloudflare?.env as unknown as Record<string, unknown> | undefined);
+    const env = getBloggerEnv(context?.cloudflare?.env as unknown as Record<string, unknown> | undefined, request);
     const { sessionId } = readBloggerCookies(request);
 
     let accessToken = manualAccessToken;

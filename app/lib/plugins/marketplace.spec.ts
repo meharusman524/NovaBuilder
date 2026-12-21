@@ -1,6 +1,6 @@
 import { webcrypto } from 'node:crypto';
 import JSZip from 'jszip';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   fetchMarketplace,
   fetchMarketplaceChangelog,
@@ -101,5 +101,32 @@ describe('plugin package validation', () => {
     expect(installed.manifest.id).toBe('novabuilder.seo-helpers');
     expect(installed.packageBytes.byteLength).toBeGreaterThan(0);
     expect(changelog).toContain('NovaBuilder SEO Helpers');
+  });
+
+  it('keeps package integrity valid even when install runs long after catalog fetch', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+
+    try {
+      vi.setSystemTime(new Date('2026-12-20T07:00:00.000Z'));
+
+      const snapshot = await fetchMarketplace();
+      const plugin = snapshot.plugins[0];
+
+      // Advance well past the 2-second DOS ZIP timestamp resolution.
+      vi.setSystemTime(new Date('2026-12-20T08:15:37.000Z'));
+
+      const installed = await installMarketplacePlugin(snapshot, plugin.id, plugin.versions[0]);
+
+      expect(installed.packageSha256).toBe(plugin.versions[0].packageSha256);
+
+      await expect(
+        installMarketplacePlugin(snapshot, plugin.id, {
+          ...plugin.versions[0],
+          packageSha256: '0'.repeat(64),
+        }),
+      ).rejects.toThrow(/Plugin integrity check failed/i);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

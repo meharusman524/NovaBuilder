@@ -448,9 +448,13 @@ export async function inspectLocalPackage(file: File) {
   };
 }
 
+const DETERMINISTIC_ZIP_DATE = new Date('2024-01-01T00:00:00.000Z');
+
 export async function createPluginPackage(manifest: PluginManifest): Promise<Blob> {
   const zip = new JSZip();
-  zip.file('manifest.json', `${JSON.stringify(manifest, null, 2)}\n`);
+  zip.file('manifest.json', `${JSON.stringify(manifest, null, 2)}\n`, {
+    date: DETERMINISTIC_ZIP_DATE,
+  });
 
   return zip.generateAsync({ type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 6 } });
 }

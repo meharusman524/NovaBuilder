@@ -3,12 +3,13 @@ import type { LoaderFunctionArgs } from 'react-router';
 import { useLoaderData } from 'react-router';
 
 const PREVIEW_CHANNEL = 'preview-updates';
+const PREVIEW_ID_RE = /^[A-Za-z0-9-]+$/;
 
 export async function loader({ params }: LoaderFunctionArgs) {
   const previewId = params.id;
 
-  if (!previewId) {
-    throw new Response('Preview ID is required', { status: 400 });
+  if (!previewId || !PREVIEW_ID_RE.test(previewId)) {
+    throw new Response('Valid Preview ID is required', { status: 400 });
   }
 
   return Response.json({ previewId });
@@ -18,73 +19,61 @@ export default function WebContainerPreview() {
   const { previewId } = useLoaderData<typeof loader>();
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const broadcastChannelRef = useRef<BroadcastChannel>(undefined);
-  const [previewUrl, setPreviewUrl] = useState('');
+  const previewUrl = `https://${previewId}.local-credentialless.webcontainer-api.io`;
+  const [reloadVersion, setReloadVersion] = useState(0);
 
-  // Handle preview refresh
   const handleRefresh = useCallback(() => {
-    if (iframeRef.current && previewUrl) {
-      // Force a clean reload
-      iframeRef.current.src = '';
-      requestAnimationFrame(() => {
-        if (iframeRef.current) {
-          iframeRef.current.src = previewUrl;
-        }
-      });
-    }
-  }, [previewUrl]);
+    setReloadVersion((version) => version + 1);
+  }, []);
 
-  // Notify other tabs that this preview is ready
   const notifyPreviewReady = useCallback(() => {
-    if (broadcastChannelRef.current && previewUrl) {
-      broadcastChannelRef.current.postMessage({
-        type: 'preview-ready',
-        previewId,
-        url: previewUrl,
-        timestamp: Date.now(),
-      });
-    }
+    broadcastChannelRef.current?.postMessage({
+      type: 'preview-ready',
+      previewId,
+      url: previewUrl,
+      timestamp: Date.now(),
+    });
   }, [previewId, previewUrl]);
 
   useEffect(() => {
     const supportsBroadcastChannel = typeof window !== 'undefined' && typeof window.BroadcastChannel === 'function';
 
     if (supportsBroadcastChannel) {
-      broadcastChannelRef.current = new window.BroadcastChannel(PREVIEW_CHANNEL);
+      const channel = new window.BroadcastChannel(PREVIEW_CHANNEL);
+      broadcastChannelRef.current = channel;
 
-      // Listen for preview updates
-      broadcastChannelRef.current.onmessage = (event) => {
-        if (event.data.previewId === previewId) {
-          if (event.data.type === 'refresh-preview' || event.data.type === 'file-change') {
-            handleRefresh();
-          }
+      channel.onmessage = (event) => {
+        const data = event?.data;
+
+        if (!data || typeof data !== 'object') {
+          return;
+        }
+
+        if (data.previewId === previewId && (data.type === 'refresh-preview' || data.type === 'file-change')) {
+          handleRefresh();
         }
       };
-    } else {
-      broadcastChannelRef.current = undefined;
+
+      return () => {
+        channel.close();
+
+        if (broadcastChannelRef.current === channel) {
+          broadcastChannelRef.current = undefined;
+        }
+      };
     }
 
-    // Construct the WebContainer preview URL
-    const url = `https://${previewId}.local-credentialless.webcontainer-api.io`;
-    setPreviewUrl(url);
+    broadcastChannelRef.current = undefined;
 
-    // Set the iframe src
-    if (iframeRef.current) {
-      iframeRef.current.src = url;
-    }
-
-    // Notify other tabs that this preview is ready
-    notifyPreviewReady();
-
-    // Cleanup
-    return () => {
-      broadcastChannelRef.current?.close();
-    };
-  }, [previewId, handleRefresh, notifyPreviewReady]);
+    return undefined;
+  }, [previewId, handleRefresh]);
 
   return (
     <div className="w-full h-full">
       <iframe
+        key={`${previewId}-${reloadVersion}`}
         ref={iframeRef}
+        src={previewUrl}
         title="WebContainer Preview"
         className="w-full h-full border-none"
         sandbox="allow-scripts allow-forms allow-popups allow-modals allow-storage-access-by-user-activation allow-same-origin"

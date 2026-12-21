@@ -1,4 +1,7 @@
 import type { ActionFunctionArgs, LoaderFunctionArgs } from 'react-router';
+import { validatePublicHttpUrl } from '~/lib/services/webTools.server';
+
+const MAX_REDIRECTS = 4;
 
 // Allowed headers to forward to the target server
 const ALLOW_HEADERS = [
@@ -41,6 +44,33 @@ const EXPOSE_HEADERS = [
   'x-redirected-url',
 ];
 
+function buildCorsHeaders(request: Request): Headers {
+  const headers = new Headers();
+  const requestOrigin = request.headers.get('origin');
+  const appOrigin = new URL(request.url).origin;
+
+  if (requestOrigin && requestOrigin === appOrigin) {
+    headers.set('Access-Control-Allow-Origin', requestOrigin);
+    headers.set('Vary', 'Origin');
+  }
+
+  headers.set('Access-Control-Allow-Methods', 'POST, GET, OPTIONS');
+  headers.set('Access-Control-Allow-Headers', ALLOW_HEADERS.join(', '));
+  headers.set('Access-Control-Expose-Headers', EXPOSE_HEADERS.join(', '));
+
+  return headers;
+}
+
+function validateGitTargetUrl(rawUrl: string): URL {
+  const parsed = validatePublicHttpUrl(rawUrl);
+
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Only HTTPS Git remotes are allowed');
+  }
+
+  return parsed;
+}
+
 // Handle all HTTP methods
 export async function action({ request, params }: ActionFunctionArgs) {
   return handleProxyRequest(request, params['*']);
@@ -58,20 +88,17 @@ async function handleProxyRequest(request: Request, path: string | undefined) {
 
     // Handle CORS preflight request
     if (request.method === 'OPTIONS') {
+      const preflightHeaders = buildCorsHeaders(request);
+      preflightHeaders.set('Access-Control-Max-Age', '86400');
+
       return new Response(null, {
-        status: 200,
-        headers: {
-          'Access-Control-Allow-Origin': '*',
-          'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
-          'Access-Control-Allow-Headers': ALLOW_HEADERS.join(', '),
-          'Access-Control-Expose-Headers': EXPOSE_HEADERS.join(', '),
-          'Access-Control-Max-Age': '86400',
-        },
+        status: 204,
+        headers: preflightHeaders,
       });
     }
 
     // Extract domain and remaining path
-    const parts = path.match(/([^\/]+)\/?(.*)/);
+    const parts = path.match(/^([^/]+)\/?(.*)/);
 
     if (!parts) {
       return Response.json({ error: 'Invalid path format' }, { status: 400 });
@@ -80,65 +107,97 @@ async function handleProxyRequest(request: Request, path: string | undefined) {
     const domain = parts[1];
     const remainingPath = parts[2] || '';
 
-    // Reconstruct the target URL with query parameters
+    // Reconstruct and validate the target URL (blocks private/local/metadata addresses)
     const url = new URL(request.url);
-    const targetURL = `https://${domain}/${remainingPath}${url.search}`;
 
-    console.log('Target URL:', targetURL);
+    let currentUrl: URL;
 
-    // Filter and prepare headers
+    try {
+      currentUrl = validateGitTargetUrl(`https://${domain}/${remainingPath}${url.search}`);
+    } catch (error) {
+      return Response.json(
+        { error: error instanceof Error ? error.message : 'Target Git host is not allowed' },
+        { status: 400 },
+      );
+    }
+
+    // Filter and prepare headers (never log Authorization or sensitive headers)
     const headers = new Headers();
 
-    // Only forward allowed headers
     for (const header of ALLOW_HEADERS) {
       if (request.headers.has(header)) {
         headers.set(header, request.headers.get(header)!);
       }
     }
 
-    // Set the host header
-    headers.set('Host', domain);
-
-    // Set Git user agent if not already present
     if (!headers.has('user-agent') || !headers.get('user-agent')?.startsWith('git/')) {
       headers.set('User-Agent', 'git/@isomorphic-git/cors-proxy');
     }
-
-    console.log('Request headers:', Object.fromEntries(headers.entries()));
 
     /*
      * `duplex` is required by undici/Node when streaming a request body, but it is
      * absent from the Cloudflare `RequestInit` type, so widen it locally.
      */
-    const fetchOptions: RequestInit & { duplex?: 'half' } = {
+    const baseOptions: RequestInit & { duplex?: 'half' } = {
       method: request.method,
       headers,
-      redirect: 'follow',
+      redirect: 'manual',
     };
 
-    // Add body for non-GET/HEAD requests
     if (!['GET', 'HEAD'].includes(request.method)) {
-      fetchOptions.body = request.body;
-      fetchOptions.duplex = 'half';
+      baseOptions.body = request.body;
+      baseOptions.duplex = 'half';
     }
 
-    // Forward the request to the target URL
-    const response = await fetch(targetURL, fetchOptions);
+    let response: Response | undefined;
+    let wasRedirected = false;
 
-    console.log('Response status:', response.status);
+    for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
+      headers.set('Host', currentUrl.host);
+      response = await fetch(currentUrl.href, baseOptions);
 
-    // Create response headers
-    const responseHeaders = new Headers();
+      if (![301, 302, 303, 307, 308].includes(response.status)) {
+        break;
+      }
 
-    // Add CORS headers
-    responseHeaders.set('Access-Control-Allow-Origin', '*');
-    responseHeaders.set('Access-Control-Allow-Methods', 'POST, GET, OPTIONS');
-    responseHeaders.set('Access-Control-Allow-Headers', ALLOW_HEADERS.join(', '));
-    responseHeaders.set('Access-Control-Expose-Headers', EXPOSE_HEADERS.join(', '));
+      const location = response.headers.get('location');
 
-    // Copy exposed headers from the target response
+      if (!location || redirects === MAX_REDIRECTS) {
+        await response.body?.cancel();
+        return Response.json({ error: 'Too many redirects or invalid redirect target' }, { status: 502 });
+      }
+
+      await response.body?.cancel();
+
+      try {
+        const nextUrl = validateGitTargetUrl(new URL(location, currentUrl).href);
+
+        // Do not forward Authorization credentials across origin boundaries.
+        if (nextUrl.origin !== currentUrl.origin) {
+          headers.delete('authorization');
+          headers.delete('x-authorization');
+        }
+
+        currentUrl = nextUrl;
+        wasRedirected = true;
+      } catch {
+        return Response.json({ error: 'Redirect target is not allowed' }, { status: 400 });
+      }
+
+      if (response.status === 303 && !['GET', 'HEAD'].includes(baseOptions.method || 'GET')) {
+        baseOptions.method = 'GET';
+        delete baseOptions.body;
+        delete baseOptions.duplex;
+      }
+    }
+
+    if (!response) {
+      return Response.json({ error: 'Proxy request failed' }, { status: 502 });
+    }
+
+    const responseHeaders = buildCorsHeaders(request);
+
     for (const header of EXPOSE_HEADERS) {
-      // Skip content-length as we'll use the original response's content-length
       if (header === 'content-length') {
         continue;
       }
@@ -148,26 +207,21 @@ async function handleProxyRequest(request: Request, path: string | undefined) {
       }
     }
 
-    // If the response was redirected, add the x-redirected-url header
-    if (response.redirected) {
-      responseHeaders.set('x-redirected-url', response.url);
+    if (wasRedirected) {
+      responseHeaders.set('x-redirected-url', currentUrl.href);
     }
 
-    console.log('Response headers:', Object.fromEntries(responseHeaders.entries()));
-
-    // Return the response with the target's body stream piped directly
     return new Response(response.body, {
       status: response.status,
       statusText: response.statusText,
       headers: responseHeaders,
     });
   } catch (error) {
-    console.error('Proxy error:', error);
+    console.error('Proxy error:', error instanceof Error ? error.message : 'Unknown error');
     return Response.json(
       {
         error: 'Proxy error',
         message: error instanceof Error ? error.message : 'Unknown error',
-        url: path ? `https://${path}` : 'Invalid URL',
       },
       { status: 500 },
     );

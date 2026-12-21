@@ -69,8 +69,16 @@ export class TerminalStore {
   }
 
   onTerminalResize(cols: number, rows: number) {
+    if (!Number.isFinite(cols) || !Number.isFinite(rows) || cols <= 0 || rows <= 0) {
+      return;
+    }
+
     for (const { process } of this.#terminals) {
-      process.resize({ cols, rows });
+      try {
+        process.resize({ cols, rows });
+      } catch {
+        // Ignore resize calls targeting a process that has already exited.
+      }
     }
   }
 

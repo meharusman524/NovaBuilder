@@ -1108,7 +1108,7 @@ export function importBlogAnalyticsCsv(
         keyword: rawKeyword,
         position: normalizedRank,
         targetUrl: pageUrl || targetDraft.publishedToBlogger?.url || `/blog/${targetDraft.slug}`,
-        lastChecked: isoDate,
+        checkedAt: isoDate,
       });
 
       if (rawPrevRank !== null && rawPrevRank >= 1 && !existingKw?.previousPosition) {

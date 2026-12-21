@@ -8,6 +8,7 @@ import { ChatDescription } from '~/lib/persistence/ChatDescription.client';
 import { providerHealthStore } from '~/lib/services/providerHealthClient';
 import { chatStore } from '~/lib/stores/chat';
 import { DEFAULT_AVATAR, profileStore } from '~/lib/stores/profile';
+import { requestCloseProject } from '~/lib/stores/projectExitGuard';
 import { providersStore } from '~/lib/stores/settings';
 import { initSidebarPreference, sidebarOpenStore, toggleSidebar } from '~/lib/stores/sidebar';
 import { classNames } from '~/utils/classNames';
@@ -94,8 +95,10 @@ export function Header() {
         <button
           type="button"
           onClick={() => {
-            chatStore.setKey('started', false);
-            navigate('/');
+            requestCloseProject(() => {
+              chatStore.setKey('started', false);
+              navigate('/');
+            });
           }}
           className="flex items-center gap-2.5 bg-transparent hover:opacity-95 transition-opacity cursor-pointer"
           aria-label="NovaBuilder Home"

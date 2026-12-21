@@ -5,19 +5,45 @@ import {
   sanitizeImageSearchQuery,
   type BlogImageStyle,
   type BlogImageStyleMeta,
+  type ImageEngineMode,
   type ImageEngineStatus,
 } from '~/lib/blog/blogImagePrompts';
+import {
+  LOCAL_MODEL_CATALOG,
+  type LocalModelCatalogEntry,
+  type LocalModelTier,
+  type SystemHardwareSpecs,
+} from '~/lib/blog/localModelCatalog';
 import { workbenchStore } from '~/lib/stores/workbench';
 import { WORK_DIR } from '~/utils/constants';
 
 export {
   BLOG_IMAGE_STYLES,
+  LOCAL_MODEL_CATALOG,
   buildBlogImagePrompt,
   sanitizeImageSearchQuery,
   type BlogImageStyle,
   type BlogImageStyleMeta,
+  type ImageEngineMode,
   type ImageEngineStatus,
+  type LocalModelCatalogEntry,
+  type LocalModelTier,
+  type SystemHardwareSpecs,
 };
+
+export const IMAGE_ENGINE_MODE_STORAGE_KEY = 'novabuilder.blog.imageEngineMode';
+
+export interface LocalImageModelInfo {
+  filename: string;
+  name: string;
+  path: string;
+  sizeBytes: number;
+  isDefault: boolean;
+  active: boolean;
+  catalogId?: string;
+  tier?: LocalModelTier;
+  recommended?: boolean;
+}
 
 export interface BlogImageResult {
   dataUrl: string;
@@ -25,6 +51,39 @@ export interface BlogImageResult {
   caption: string;
   savedPath?: string;
   publicUrl?: string;
+  fallbackReason?: string;
+}
+
+export function getPreferredImageEngineMode(): ImageEngineMode {
+  if (typeof window === 'undefined') {
+    return 'auto';
+  }
+
+  try {
+    const raw = window.localStorage.getItem(IMAGE_ENGINE_MODE_STORAGE_KEY);
+
+    if (raw === 'auto' || raw === 'local-engine' || raw === 'canvas') {
+      return raw;
+    }
+  } catch {
+    // Ignore storage access restrictions.
+  }
+
+  return 'auto';
+}
+
+export function setPreferredImageEngineMode(mode: ImageEngineMode): ImageEngineMode {
+  const safeMode: ImageEngineMode = mode === 'local-engine' || mode === 'canvas' ? mode : 'auto';
+
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(IMAGE_ENGINE_MODE_STORAGE_KEY, safeMode);
+    } catch {
+      // Ignore storage write errors.
+    }
+  }
+
+  return safeMode;
 }
 
 function hashSeed(input: string): number {
@@ -422,7 +481,183 @@ export interface ImageEngineStatusDetail {
   endpoint: string;
   checkedPath?: string | null;
   checkedAt?: string;
+  activeModel?: string;
+  lastError?: string;
+  hardwareSpecs?: SystemHardwareSpecs;
+  recommendedModelId?: string;
+  recommendedModelFilename?: string;
+  downloadingModelId?: string;
   via: 'electron-ipc' | 'http-probe' | 'fallback';
+}
+
+export interface ElectronImageEngineBridge {
+  getStatus?: () => Promise<{
+    status?: ImageEngineStatus;
+    progress?: number;
+    port?: number;
+    activeModel?: string;
+    lastError?: string;
+    hardwareSpecs?: SystemHardwareSpecs;
+    recommendedModelId?: string;
+    recommendedModelFilename?: string;
+    downloadingModelId?: string;
+  }>;
+  listModels?: () => Promise<{
+    models: LocalImageModelInfo[];
+    activeModel: string;
+    engineDir: string;
+    modelsDir?: string;
+    hardwareSpecs?: SystemHardwareSpecs;
+    recommendedModelId?: string;
+    recommendedModelFilename?: string;
+    catalog?: readonly LocalModelCatalogEntry[];
+  }>;
+  selectModel?: (filename: string) => Promise<{
+    status?: ImageEngineStatus;
+    progress?: number;
+    port?: number;
+    activeModel?: string;
+    lastError?: string;
+  }>;
+  downloadModel?: (modelId: string) => Promise<{
+    ok: boolean;
+    error?: string;
+  }>;
+  importModel?: () => Promise<{
+    canceled: boolean;
+    model?: LocalImageModelInfo;
+    error?: string;
+  }>;
+  openModelsFolder?: () => Promise<{ ok: boolean; path?: string; error?: string }>;
+  restartEngine?: () => Promise<{ status?: ImageEngineStatus; progress?: number; port?: number }>;
+  onStatusChange?: (
+    cb: (info: {
+      status: ImageEngineStatus;
+      progress?: number;
+      port?: number;
+      activeModel?: string;
+      lastError?: string;
+      hardwareSpecs?: SystemHardwareSpecs;
+      recommendedModelId?: string;
+      recommendedModelFilename?: string;
+      downloadingModelId?: string;
+    }) => void,
+  ) => () => void;
+}
+
+export function getElectronImageEngineBridge(): ElectronImageEngineBridge | undefined {
+  if (typeof window === 'undefined') {
+    return undefined;
+  }
+
+  return (window as Window & { imageEngine?: ElectronImageEngineBridge }).imageEngine;
+}
+
+export async function listLocalImageModels(): Promise<{
+  supported: boolean;
+  models: LocalImageModelInfo[];
+  activeModel?: string;
+  modelsDir?: string;
+  hardwareSpecs?: SystemHardwareSpecs;
+  recommendedModelId?: string;
+  recommendedModelFilename?: string;
+  catalog: readonly LocalModelCatalogEntry[];
+}> {
+  const bridge = getElectronImageEngineBridge();
+
+  if (!bridge?.listModels) {
+    return { supported: false, models: [], catalog: LOCAL_MODEL_CATALOG };
+  }
+
+  try {
+    const res = await bridge.listModels();
+
+    return {
+      supported: true,
+      models: Array.isArray(res?.models) ? res.models : [],
+      activeModel: res?.activeModel,
+      modelsDir: res?.modelsDir,
+      hardwareSpecs: res?.hardwareSpecs,
+      recommendedModelId: res?.recommendedModelId,
+      recommendedModelFilename: res?.recommendedModelFilename,
+      catalog: Array.isArray(res?.catalog) && res.catalog.length > 0 ? res.catalog : LOCAL_MODEL_CATALOG,
+    };
+  } catch {
+    return { supported: true, models: [], catalog: LOCAL_MODEL_CATALOG };
+  }
+}
+
+export async function downloadLocalImageModel(modelId: string): Promise<{
+  supported: boolean;
+  ok: boolean;
+  error?: string;
+}> {
+  const bridge = getElectronImageEngineBridge();
+
+  if (!bridge?.downloadModel) {
+    return {
+      supported: false,
+      ok: false,
+      error: 'One-click verified model downloads are available in the NovaBuilder desktop app.',
+    };
+  }
+
+  const res = await bridge.downloadModel(modelId);
+
+  return {
+    supported: true,
+    ok: Boolean(res?.ok),
+    error: res?.error,
+  };
+}
+
+export async function selectLocalImageModel(filename: string): Promise<boolean> {
+  const bridge = getElectronImageEngineBridge();
+
+  if (!bridge?.selectModel) {
+    return false;
+  }
+
+  await bridge.selectModel(filename);
+
+  return true;
+}
+
+export async function importLocalImageModel(): Promise<{
+  supported: boolean;
+  canceled?: boolean;
+  model?: LocalImageModelInfo;
+  error?: string;
+}> {
+  const bridge = getElectronImageEngineBridge();
+
+  if (!bridge?.importModel) {
+    return {
+      supported: false,
+      error: 'Custom local model import is available in the NovaBuilder desktop app.',
+    };
+  }
+
+  const res = await bridge.importModel();
+
+  return {
+    supported: true,
+    canceled: Boolean(res?.canceled),
+    model: res?.model,
+    error: res?.error,
+  };
+}
+
+export async function openLocalImageModelsFolder(): Promise<boolean> {
+  const bridge = getElectronImageEngineBridge();
+
+  if (!bridge?.openModelsFolder) {
+    return false;
+  }
+
+  const res = await bridge.openModelsFolder();
+
+  return Boolean(res?.ok);
 }
 
 /**
@@ -434,31 +669,29 @@ export async function checkImageEngineStatusDetail(options?: {
 }): Promise<ImageEngineStatusDetail> {
   const defaultEndpoint = 'http://127.0.0.1:7865';
 
-  if (typeof window !== 'undefined') {
-    const electronBridge = (
-      window as Window & {
-        imageEngine?: {
-          getStatus?: () => Promise<{ status?: ImageEngineStatus; progress?: number; port?: number }>;
+  const electronBridge = getElectronImageEngineBridge();
+
+  if (electronBridge?.getStatus) {
+    try {
+      const result = await electronBridge.getStatus();
+
+      if (result?.status === 'ready' || result?.status === 'optimizing' || result?.status === 'standard') {
+        return {
+          status: result.status,
+          ...(typeof result.progress === 'number' ? { progress: result.progress } : {}),
+          ...(result.activeModel ? { activeModel: result.activeModel } : {}),
+          ...(result.lastError ? { lastError: result.lastError } : {}),
+          ...(result.hardwareSpecs ? { hardwareSpecs: result.hardwareSpecs } : {}),
+          ...(result.recommendedModelId ? { recommendedModelId: result.recommendedModelId } : {}),
+          ...(result.recommendedModelFilename ? { recommendedModelFilename: result.recommendedModelFilename } : {}),
+          ...(result.downloadingModelId ? { downloadingModelId: result.downloadingModelId } : {}),
+          endpoint: `http://127.0.0.1:${result.port || 7865}`,
+          via: 'electron-ipc',
+          checkedAt: new Date().toISOString(),
         };
       }
-    ).imageEngine;
-
-    if (electronBridge?.getStatus) {
-      try {
-        const result = await electronBridge.getStatus();
-
-        if (result?.status === 'ready' || result?.status === 'optimizing' || result?.status === 'standard') {
-          return {
-            status: result.status,
-            ...(typeof result.progress === 'number' ? { progress: result.progress } : {}),
-            endpoint: `http://127.0.0.1:${result.port || 7865}`,
-            via: 'electron-ipc',
-            checkedAt: new Date().toISOString(),
-          };
-        }
-      } catch {
-        // Fall through to HTTP status check if permitted.
-      }
+    } catch {
+      // Fall through to HTTP status check if permitted.
     }
   }
 
@@ -554,16 +787,18 @@ export async function convertDataUrlToJpegDataUrl(dataUrl: string, quality = 0.9
 }
 
 /**
- * Zero-friction self-contained image generator:
- *  1. Tries the local built-in engine (127.0.0.1:7865) when running.
- *  2. Falls back instantly to high-res offline Canvas JPEG generation.
- *  3. Auto-saves the real `.jpg` into `public/images/blog/` when a project is active.
+ * Self-contained image generator supporting three explicit modes:
+ *  - `auto`: tries local built-in AI engine (127.0.0.1:7865) first, falls back to offline Canvas.
+ *  - `local-engine`: strictly uses the local AI engine and surfaces errors instead of silently swapping to Canvas.
+ *  - `canvas`: immediately renders offline branded HTML5 Canvas JPEG graphics.
  */
 export async function generateBlogImage(options: {
   prompt: string;
   slug: string;
   style?: BlogImageStyle;
   mode?: 'cover' | 'section';
+  engineMode?: ImageEngineMode;
+  modelFilename?: string;
   seed?: number;
   sectionIndex?: number;
   category?: string;
@@ -571,41 +806,58 @@ export async function generateBlogImage(options: {
 }): Promise<BlogImageResult> {
   const mode = options.mode ?? 'cover';
   const style = options.style ?? 'editorial-photo';
+  const engineMode: ImageEngineMode = options.engineMode ?? getPreferredImageEngineMode();
   const caption = options.prompt.trim() || (mode === 'cover' ? 'Article cover' : 'Section visual');
 
   let dataUrl: string | null = null;
   let source: 'local-engine' | 'canvas' = 'canvas';
+  let fallbackReason: string | undefined;
 
-  // Priority 1: Local built-in engine on 127.0.0.1:7865 (zero external APIs)
-  try {
-    const response = await fetch('/api/blog/images', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        action: 'generate',
-        query: caption,
-        style,
-        mode,
-        seed: options.seed,
-      }),
-    });
+  if (engineMode !== 'canvas') {
+    try {
+      const response = await fetch('/api/blog/images', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'generate',
+          query: caption,
+          style,
+          mode,
+          seed: options.seed,
+          engineMode,
+          ...(options.modelFilename ? { modelFilename: options.modelFilename } : {}),
+        }),
+      });
 
-    if (response.ok) {
-      const payload = (await response.json()) as {
-        available?: boolean;
-        dataUrl?: string;
-      };
+      if (response.ok) {
+        const payload = (await response.json()) as {
+          available?: boolean;
+          dataUrl?: string;
+          error?: string;
+        };
 
-      if (payload.available && typeof payload.dataUrl === 'string' && payload.dataUrl.startsWith('data:image/')) {
-        dataUrl = await convertDataUrlToJpegDataUrl(payload.dataUrl, 0.9);
-        source = 'local-engine';
+        if (payload.available && typeof payload.dataUrl === 'string' && payload.dataUrl.startsWith('data:image/')) {
+          dataUrl = await convertDataUrlToJpegDataUrl(payload.dataUrl, 0.9);
+          source = 'local-engine';
+        } else if (payload.error) {
+          fallbackReason = payload.error;
+        }
+      } else {
+        fallbackReason = `Image API returned HTTP ${response.status}.`;
       }
+    } catch (error) {
+      fallbackReason = error instanceof Error ? error.message : 'Unable to reach local image API.';
     }
-  } catch {
-    // Seamlessly continue to instant offline Canvas generation.
+
+    if (!dataUrl && engineMode === 'local-engine') {
+      throw new Error(
+        fallbackReason ||
+          'Local AI image engine is not ready yet. Wait for background setup to finish or switch to HTML5 Canvas.',
+      );
+    }
   }
 
-  // Priority 2: Instant 100% offline branded Canvas JPEG graphic
+  // Instant 100% offline branded Canvas JPEG graphic (when Canvas selected or Auto falls back)
   if (!dataUrl) {
     dataUrl = renderBrandedCanvasImage({
       prompt: caption,
@@ -637,5 +889,6 @@ export async function generateBlogImage(options: {
     caption,
     savedPath,
     publicUrl,
+    ...(fallbackReason && source === 'canvas' ? { fallbackReason } : {}),
   };
 }

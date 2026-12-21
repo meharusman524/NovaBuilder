@@ -9,6 +9,7 @@ import { openPreviewWindow, WINDOW_SIZES, type WindowSize } from './preview-wind
 import { usePreviewInspector } from './usePreviewInspector';
 import { IconButton } from '~/components/ui/IconButton';
 import { ExpoQrModal } from '~/components/workbench/ExpoQrModal';
+import { resolveActivePreviewIndex } from '~/lib/stores/previews';
 import { expoUrlAtom } from '~/lib/stores/qrCodeStore';
 import { workbenchStore } from '~/lib/stores/workbench';
 
@@ -25,10 +26,16 @@ export const Preview = memo(({ selectedElement, setSelectedElement }: PreviewPro
   const [isPortDropdownOpen, setIsPortDropdownOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const hasSelectedPreview = useRef(false);
+  const selectedPortRef = useRef<number | null>(null);
+  const lastBaseUrlRef = useRef<string | undefined>(undefined);
   const previews = useStore(workbenchStore.previews);
-  const activePreview = previews[activePreviewIndex];
+  const safeActiveIndex = resolveActivePreviewIndex(previews, activePreviewIndex, selectedPortRef.current);
+  const activePreview = previews[safeActiveIndex];
   const [displayPath, setDisplayPath] = useState('/');
   const [iframeUrl, setIframeUrl] = useState<string | undefined>();
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [isIframeLoading, setIsIframeLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
   const [isSelectionMode, setIsSelectionMode] = useState(false);
   const [isPreviewPaused, setIsPreviewPaused] = useState(false);
   const [isDeviceModeOn, setIsDeviceModeOn] = useState(false);
@@ -42,18 +49,55 @@ export const Preview = memo(({ selectedElement, setSelectedElement }: PreviewPro
   const expoUrl = useStore(expoUrlAtom);
   const [isExpoQrModalOpen, setIsExpoQrModalOpen] = useState(false);
 
+  const iframeKey = `${activePreview?.port ?? 'none'}:${activePreview?.refreshVersion ?? 0}:${reloadNonce}`;
+
+  useEffect(() => {
+    if (safeActiveIndex !== activePreviewIndex) {
+      setActivePreviewIndex(safeActiveIndex);
+    }
+  }, [safeActiveIndex, activePreviewIndex]);
+
   useEffect(() => {
     if (!activePreview) {
+      lastBaseUrlRef.current = undefined;
+      selectedPortRef.current = null;
       setIframeUrl(undefined);
       setDisplayPath('/');
+      setIsIframeLoading(false);
+      setPreviewError(null);
 
       return;
     }
 
+    selectedPortRef.current = activePreview.port;
+
     const { baseUrl } = activePreview;
-    setIframeUrl(baseUrl);
-    setDisplayPath('/');
+
+    if (lastBaseUrlRef.current !== baseUrl) {
+      lastBaseUrlRef.current = baseUrl;
+      setIframeUrl(baseUrl);
+      setDisplayPath('/');
+      setPreviewError(null);
+      setIsIframeLoading(activePreview.ready);
+    } else if (activePreview.ready) {
+      setPreviewError(null);
+    }
   }, [activePreview]);
+
+  useEffect(() => {
+    if (!activePreview || !isIframeLoading) {
+      return undefined;
+    }
+
+    // Never leave the loading indicator stuck indefinitely for cross-origin iframes.
+    const timeout = setTimeout(() => {
+      setIsIframeLoading(false);
+    }, 10_000);
+
+    return () => {
+      clearTimeout(timeout);
+    };
+  }, [activePreview, isIframeLoading, iframeKey]);
 
   const findMinPortIndex = useCallback(
     (minIndex: number, preview: { port: number }, index: number, array: { port: number }[]) => {
@@ -66,14 +110,39 @@ export const Preview = memo(({ selectedElement, setSelectedElement }: PreviewPro
     if (previews.length > 1 && !hasSelectedPreview.current) {
       const minPortIndex = previews.reduce(findMinPortIndex, 0);
       setActivePreviewIndex(minPortIndex);
+      selectedPortRef.current = previews[minPortIndex]?.port ?? null;
     }
   }, [previews, findMinPortIndex]);
 
-  const reloadPreview = () => {
-    if (iframeRef.current) {
-      iframeRef.current.src = iframeRef.current.src;
+  const reloadPreview = useCallback(() => {
+    if (!activePreview) {
+      return;
     }
-  };
+
+    setPreviewError(null);
+    setIsIframeLoading(true);
+    setReloadNonce((nonce) => nonce + 1);
+  }, [activePreview]);
+
+  const handleSelectPreviewIndex = useCallback(
+    (index: number) => {
+      const clampedIndex = resolveActivePreviewIndex(previews, index, null);
+      setActivePreviewIndex(clampedIndex);
+      selectedPortRef.current = previews[clampedIndex]?.port ?? null;
+      setPreviewError(null);
+    },
+    [previews],
+  );
+
+  const handleIframeLoad = useCallback(() => {
+    setIsIframeLoading(false);
+    setPreviewError(null);
+  }, []);
+
+  const handleIframeError = useCallback(() => {
+    setIsIframeLoading(false);
+    setPreviewError('Preview failed to load. Confirm the dev server is running and try refreshing.');
+  }, []);
 
   const toggleFullscreen = async () => {
     if (!isFullscreen && containerRef.current) {
@@ -104,7 +173,7 @@ export const Preview = memo(({ selectedElement, setSelectedElement }: PreviewPro
 
   const openInNewTab = () => {
     if (activePreview?.baseUrl) {
-      window.open(activePreview?.baseUrl, '_blank');
+      window.open(activePreview.baseUrl, '_blank', 'noopener,noreferrer');
     }
   };
 
@@ -205,8 +274,8 @@ export const Preview = memo(({ selectedElement, setSelectedElement }: PreviewPro
 
         <div className="flex-grow flex items-center gap-1.5 bg-bolt-elements-preview-addressBar-background border border-bolt-elements-borderColor text-bolt-elements-preview-addressBar-text rounded-xl px-2 py-1 text-sm hover:bg-bolt-elements-preview-addressBar-backgroundHover hover:focus-within:bg-bolt-elements-preview-addressBar-backgroundActive focus-within:bg-bolt-elements-preview-addressBar-backgroundActive focus-within:border-bolt-elements-borderColorActive focus-within:text-bolt-elements-preview-addressBar-textActive transition-colors">
           <PortDropdown
-            activePreviewIndex={activePreviewIndex}
-            setActivePreviewIndex={setActivePreviewIndex}
+            activePreviewIndex={safeActiveIndex}
+            setActivePreviewIndex={handleSelectPreviewIndex}
             isDropdownOpen={isPortDropdownOpen}
             setHasSelectedPreview={(value) => (hasSelectedPreview.current = value)}
             setIsDropdownOpen={setIsPortDropdownOpen}
@@ -229,9 +298,15 @@ export const Preview = memo(({ selectedElement, setSelectedElement }: PreviewPro
                   targetPath = '/' + targetPath;
                 }
 
-                const fullUrl = activePreview.baseUrl + targetPath;
-                setIframeUrl(fullUrl);
-                setDisplayPath(targetPath);
+                try {
+                  const fullUrl = new URL(targetPath, activePreview.baseUrl).href;
+                  setPreviewError(null);
+                  setIsIframeLoading(true);
+                  setIframeUrl(fullUrl);
+                  setDisplayPath(targetPath);
+                } catch {
+                  setPreviewError('Invalid preview URL path.');
+                }
 
                 if (inputRef.current) {
                   inputRef.current.blur();
@@ -315,7 +390,7 @@ export const Preview = memo(({ selectedElement, setSelectedElement }: PreviewPro
                           }
 
                           const match = activePreview.baseUrl.match(
-                            /^https?:\/\/([^.]+)\.local-credentialless\.webcontainer-api\.io/,
+                            /^https?:\/\/([A-Za-z0-9-]+)\.local(?:-credentialless|-corp)?\.webcontainer-api\.io/,
                           );
 
                           if (!match) {
@@ -330,7 +405,7 @@ export const Preview = memo(({ selectedElement, setSelectedElement }: PreviewPro
                           window.open(
                             previewUrl,
                             `preview-${previewId}`,
-                            'width=1280,height=720,menubar=no,toolbar=no,location=no,status=no,resizable=yes',
+                            'width=1280,height=720,menubar=no,toolbar=no,location=no,status=no,resizable=yes,noopener,noreferrer',
                           );
                         }}
                       >
@@ -511,6 +586,7 @@ export const Preview = memo(({ selectedElement, setSelectedElement }: PreviewPro
                     />
 
                     <iframe
+                      key={iframeKey}
                       ref={iframeRef}
                       title="preview"
                       style={{
@@ -523,18 +599,48 @@ export const Preview = memo(({ selectedElement, setSelectedElement }: PreviewPro
                       src={iframeUrl}
                       sandbox="allow-scripts allow-forms allow-popups allow-modals allow-storage-access-by-user-activation allow-same-origin"
                       allow="cross-origin-isolated"
+                      onLoad={handleIframeLoad}
+                      onError={handleIframeError}
                     />
                   </div>
                 </div>
               ) : (
                 <iframe
+                  key={iframeKey}
                   ref={iframeRef}
                   title="preview"
                   className="border-none w-full h-full bg-bolt-elements-background-depth-1"
                   src={iframeUrl}
                   sandbox="allow-scripts allow-forms allow-popups allow-modals allow-storage-access-by-user-activation allow-same-origin"
                   allow="geolocation; ch-ua-full-version-list; cross-origin-isolated; screen-wake-lock; publickey-credentials-get; shared-storage-select-url; ch-ua-arch; bluetooth; compute-pressure; ch-prefers-reduced-transparency; deferred-fetch; usb; ch-save-data; publickey-credentials-create; shared-storage; deferred-fetch-minimal; run-ad-auction; ch-ua-form-factors; ch-downlink; otp-credentials; payment; ch-ua; ch-ua-model; ch-ect; autoplay; camera; private-state-token-issuance; accelerometer; ch-ua-platform-version; idle-detection; private-aggregation; interest-cohort; ch-viewport-height; local-fonts; ch-ua-platform; midi; ch-ua-full-version; xr-spatial-tracking; clipboard-read; gamepad; display-capture; keyboard-map; join-ad-interest-group; ch-width; ch-prefers-reduced-motion; browsing-topics; encrypted-media; gyroscope; serial; ch-rtt; ch-ua-mobile; window-management; unload; ch-dpr; ch-prefers-color-scheme; ch-ua-wow64; attribution-reporting; fullscreen; identity-credentials-get; private-state-token-redemption; hid; ch-ua-bitness; storage-access; sync-xhr; ch-device-memory; ch-viewport-width; picture-in-picture; magnetometer; clipboard-write; microphone"
+                  onLoad={handleIframeLoad}
+                  onError={handleIframeError}
                 />
+              )}
+              {!isPreviewPaused && (!activePreview.ready || isIframeLoading) && !previewError && (
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-bolt-elements-background-depth-1/75 backdrop-blur-[1px]">
+                  <div className="flex items-center gap-2 rounded-lg border border-bolt-elements-borderColor bg-bolt-elements-background-depth-2 px-3 py-2 text-xs text-bolt-elements-textSecondary shadow-sm">
+                    <div className="i-ph:spinner-gap animate-spin text-sm text-[#7C5CFF]" />
+                    <span>
+                      {activePreview.ready ? 'Loading preview…' : `Starting server on port ${activePreview.port}…`}
+                    </span>
+                  </div>
+                </div>
+              )}
+              {!isPreviewPaused && previewError && (
+                <div className="absolute inset-0 flex items-center justify-center bg-bolt-elements-background-depth-1/95 p-6 text-center">
+                  <div className="max-w-sm space-y-3 rounded-xl border border-bolt-elements-borderColor bg-bolt-elements-background-depth-2 p-5 shadow-sm">
+                    <p className="text-sm font-semibold text-bolt-elements-textPrimary">Preview unavailable</p>
+                    <p className="text-xs text-bolt-elements-textSecondary">{previewError}</p>
+                    <button
+                      type="button"
+                      onClick={reloadPreview}
+                      className="rounded-lg bg-[#7C5CFF] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#6A4AE8]"
+                    >
+                      Retry Preview
+                    </button>
+                  </div>
+                </div>
               )}
               {!isPreviewPaused && (
                 <ScreenshotSelector

@@ -55,6 +55,7 @@ import {
 } from '~/lib/persistence/crashRecovery';
 import { chatStore } from '~/lib/stores/chat';
 import { DEFAULT_AVATAR, profileStore } from '~/lib/stores/profile';
+import { requestCloseProject } from '~/lib/stores/projectExitGuard';
 import { setSidebarOpen, sidebarOpenStore } from '~/lib/stores/sidebar';
 import { workbenchStore } from '~/lib/stores/workbench';
 import { classNames } from '~/utils/classNames';
@@ -634,9 +635,11 @@ export const Menu = () => {
             <button
               type="button"
               onClick={() => {
-                setOpen(false);
-                chatStore.setKey('started', false);
-                navigate('/');
+                requestCloseProject(() => {
+                  setOpen(false);
+                  chatStore.setKey('started', false);
+                  navigate('/');
+                });
               }}
               className={navItemClass(
                 !chat.started &&
@@ -778,10 +781,12 @@ export const Menu = () => {
               <button
                 type="button"
                 onClick={() => {
-                  markCrashRecoveryCommitted();
-                  closeSidebar();
-                  chatStore.setKey('started', false);
-                  navigate('/');
+                  requestCloseProject(() => {
+                    markCrashRecoveryCommitted();
+                    closeSidebar();
+                    chatStore.setKey('started', false);
+                    navigate('/');
+                  });
                 }}
                 style={{ backgroundColor: '#6d28d9', color: '#ffffff' }}
                 className="flex-1 flex gap-2 items-center justify-center bg-gradient-to-r from-[#6d28d9] to-[#7c3aed] rounded-xl px-4 py-2 transition-all cursor-pointer shadow-md"

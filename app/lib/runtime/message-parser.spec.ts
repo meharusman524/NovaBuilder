@@ -1069,6 +1069,84 @@ describe('EnhancedStreamingMessageParser incremental isolation', () => {
       /\/src\/second.ts$/,
     );
   });
+
+  it('wraps stray fenced code blocks that appear outside an existing boltArtifact', () => {
+    const callbacks = {
+      onArtifactOpen: vi.fn<ArtifactCallback>(),
+      onArtifactClose: vi.fn<ArtifactCallback>(),
+      onActionOpen: vi.fn<ActionCallback>(),
+      onActionClose: vi.fn<ActionCallback>(),
+    };
+
+    const parser = new EnhancedStreamingMessageParser({ callbacks });
+
+    const input = [
+      '<boltArtifact id="a1" title="First"><boltAction type="file" filePath="src/first.ts">export const a = 1;</boltAction></boltArtifact>',
+      '',
+      '**File:** `src/second.ts`',
+      '```ts',
+      'export const b = 2;',
+      '```',
+    ].join('\n');
+
+    parser.parse('msg-mixed', input, true);
+
+    const filePaths = callbacks.onActionClose.mock.calls.map(
+      ([data]) => (data.action as { filePath?: string }).filePath,
+    );
+
+    expect(filePaths).toEqual(['src/first.ts', '/src/second.ts']);
+  });
+
+  it('detects fence info filenames, File: labels with intro lines, and bare first-line path comments', () => {
+    const callbacks = {
+      onArtifactOpen: vi.fn<ArtifactCallback>(),
+      onArtifactClose: vi.fn<ArtifactCallback>(),
+      onActionOpen: vi.fn<ActionCallback>(),
+      onActionClose: vi.fn<ActionCallback>(),
+    };
+
+    const parser = new EnhancedStreamingMessageParser({ callbacks });
+
+    const input = [
+      '```tsx title="src/Card.tsx"',
+      'export function Card() { return <div>Card</div>; }',
+      '```',
+      '',
+      '### File: src/utils/format.ts',
+      'Here is the complete helper:',
+      '```ts',
+      'export const format = (s: string) => s.trim();',
+      '```',
+      '',
+      '```ts',
+      '// src/utils/math.ts',
+      'export const add = (a: number, b: number) => a + b;',
+      '```',
+    ].join('\n');
+
+    parser.parse('msg-local-patterns', input, true);
+
+    const filePaths = callbacks.onActionClose.mock.calls.map(
+      ([data]) => (data.action as { filePath?: string }).filePath,
+    );
+
+    expect(filePaths).toEqual(['/src/Card.tsx', '/src/utils/format.ts', '/src/utils/math.ts']);
+  });
+
+  it('does not turn bare non-file comments into file actions', () => {
+    const callbacks = {
+      onArtifactOpen: vi.fn<ArtifactCallback>(),
+      onArtifactClose: vi.fn<ArtifactCallback>(),
+      onActionOpen: vi.fn<ActionCallback>(),
+      onActionClose: vi.fn<ActionCallback>(),
+    };
+
+    const parser = new EnhancedStreamingMessageParser({ callbacks });
+    parser.parse('msg-comment-guard', '```ts\n// example.com\nconst x = 1;\n```', true);
+
+    expect(callbacks.onActionClose).not.toHaveBeenCalled();
+  });
 });
 
 function runTest(input: string | string[], outputOrExpectedResult: string | ExpectedResult) {

@@ -95,15 +95,13 @@ export class EnhancedStreamingMessageParser extends StreamingMessageParser {
   parse(messageId: string, input: string, isFinal = false): string {
     const normalizedInput = this._normalizeToolCallText(messageId, input, isFinal);
 
-    // If native or tool-call-normalized artifacts are present, parse incrementally without regex code-block scanning
-    if (this._hasDetectedArtifacts(normalizedInput)) {
-      const output = super.parse(messageId, normalizedInput);
-      this._lastEmittedOutput.set(messageId, (this._lastEmittedOutput.get(messageId) || '') + output);
-
-      return output;
-    }
-
-    const enhancedInput = this._detectAndWrapCodeBlocks(messageId, normalizedInput);
+    /*
+     * Wrap stray fenced code blocks even if the message already contains a boltArtifact,
+     * without touching anything inside existing <boltArtifact>...</boltArtifact> blocks.
+     */
+    const enhancedInput = this._hasDetectedArtifacts(normalizedInput)
+      ? this._wrapCodeBlocksOutsideArtifacts(messageId, normalizedInput)
+      : this._detectAndWrapCodeBlocks(messageId, normalizedInput);
 
     if (enhancedInput === normalizedInput) {
       const output = super.parse(messageId, normalizedInput);
@@ -188,6 +186,38 @@ export class EnhancedStreamingMessageParser extends StreamingMessageParser {
     return input.includes('<boltArtifact') || input.includes('</boltArtifact>');
   }
 
+  private _wrapCodeBlocksOutsideArtifacts(messageId: string, input: string): string {
+    const parts: string[] = [];
+    const artifactRegex = /<boltArtifact\b[\s\S]*?(?:<\/boltArtifact>|$)/gi;
+
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
+
+    while ((match = artifactRegex.exec(input)) !== null) {
+      const before = input.slice(lastIndex, match.index);
+
+      if (before.includes('```')) {
+        parts.push(this._detectAndWrapCodeBlocks(messageId, before));
+      } else {
+        parts.push(before);
+      }
+
+      // Preserve existing artifact verbatim.
+      parts.push(match[0]);
+      lastIndex = match.index + match[0].length;
+    }
+
+    const trailing = input.slice(lastIndex);
+
+    if (trailing.includes('```')) {
+      parts.push(this._detectAndWrapCodeBlocks(messageId, trailing));
+    } else {
+      parts.push(trailing);
+    }
+
+    return parts.join('');
+  }
+
   private _detectAndWrapCodeBlocks(messageId: string, input: string): string {
     // Initialize processed blocks map for this message if not exists
     if (!this._processedCodeBlocks.has(messageId)) {
@@ -203,36 +233,44 @@ export class EnhancedStreamingMessageParser extends StreamingMessageParser {
 
     // Optimized regex patterns with better performance
     const patterns = [
-      // Pattern 1: File path (optionally inside Markdown heading, bold, backticks, or list bullet) followed by code block
+      // Pattern 0: Fence info string contains file path on the same line (e.g. ```tsx title="src/App.tsx", ```tsx:src/App.tsx, ```tsx src/App.tsx)
       {
         regex:
-          /(?:^|\n)\s*(?:#{1,6}\s+|(?:[-*]|\d+\.)\s+|\*\*|\*)*[`'"]*([\/\w\-\.]+\.\w+)[`'"]*(?:\*\*|\*)?:?\s*\n+```(\w*)\n([\s\S]*?)```/gim,
+          /```([a-zA-Z0-9_+-]*)(?:[ \t]+(?:title|file|filename|path)=["']?([\/\w\-\.]+\.\w+)["']?|[ \t]*:[ \t]*([\/\w\-\.]+\.\w+)|[ \t]+([\/\w\-\.]+\.\w+))[^\r\n]*\r?\n([\s\S]*?)```/gi,
+        type: 'fence_filename',
+      },
+
+      // Pattern 1: File path (optionally with File:/Path: label, heading, bold, backticks, or list bullet) followed by code block
+      {
+        regex:
+          /(?:^|\r?\n)\s*(?:#{1,6}\s+|(?:[-*]|\d+\.)\s+|\*\*|\*)*(?:(?:file|filename|filepath|path)\s*[:=-](?:\*\*|\*)*\s*)?(?:\*\*|\*)*[`'"]*([\/\w\-\.]+\.\w+)[`'"]*(?:\*\*|\*)?:?\s*(?:\r?\n)+(?:[^\r\n`]{0,80}:\s*(?:\r?\n)+)?```(\w*)\r?\n([\s\S]*?)```/gim,
         type: 'file_path',
       },
 
       // Pattern 2: Explicit file creation mentions
       {
         regex:
-          /(?:create|update|modify|edit|write|add|generate|here'?s?|file:?)\s+(?:a\s+)?(?:new\s+)?(?:file\s+)?(?:called\s+)?[`'"]*([\/\w\-\.]+\.\w+)[`'"]*:?\s*\n+```(\w*)\n([\s\S]*?)```/gi,
+          /(?:create|update|modify|edit|write|add|generate|save\s+as|save\s+to|here'?s?|file:?)\s+(?:a\s+)?(?:new\s+)?(?:file\s+)?(?:called\s+)?[`'"]*([\/\w\-\.]+\.\w+)[`'"]*:?\s*\r?\n+```(\w*)\r?\n([\s\S]*?)```/gi,
         type: 'explicit_create',
       },
 
-      // Pattern 3: Code blocks with filename comments
+      // Pattern 3: Code blocks with filename comments (e.g. // file: src/App.tsx, // src/App.tsx, <!-- index.html -->)
       {
-        regex: /```(\w*)\n(?:\/\/|#|<!--)\s*(?:file:?|filename:?)\s*([\/\w\-\.]+\.\w+).*?\n([\s\S]*?)```/gi,
+        regex:
+          /```(\w*)\r?\n(?:\/\/|#|<!--|\/\*)\s*(?:file:?|filename:?|filepath:?)?\s*([\/\w\-\.]+\.\w+)(?:\s*-->|\s*\*\/)?[^\r\n]*\r?\n([\s\S]*?)```/gi,
         type: 'comment_filename',
       },
 
       // Pattern 4: Code block with "in <filename>" context
       {
-        regex: /(?:in|for|update)\s+[`'"]*([\/\w\-\.]+\.\w+)[`'"]*:?\s*\n+```(\w*)\n([\s\S]*?)```/gi,
+        regex: /(?:in|for|update)\s+[`'"]*([\/\w\-\.]+\.\w+)[`'"]*:?\s*\r?\n+```(\w*)\r?\n([\s\S]*?)```/gi,
         type: 'in_filename',
       },
 
       // Pattern 5: Structured files (package.json, components)
       {
         regex:
-          /```(?:json|jsx?|tsx?|html?|vue|svelte)\n(\{[\s\S]*?"(?:name|version|scripts|dependencies|devDependencies)"[\s\S]*?\}|<\w+[^>]*>[\s\S]*?<\/\w+>[\s\S]*?)```/gi,
+          /```(?:json|jsx?|tsx?|html?|vue|svelte)\r?\n(\{[\s\S]*?"(?:name|version|scripts|dependencies|devDependencies)"[\s\S]*?\}|<\w+[^>]*>[\s\S]*?<\/\w+>[\s\S]*?)```/gi,
         type: 'structured_file',
       },
     ];
@@ -253,8 +291,25 @@ export class EnhancedStreamingMessageParser extends StreamingMessageParser {
         let content: string;
 
         // Extract based on pattern type
-        if (pattern.type === 'comment_filename') {
+        if (pattern.type === 'fence_filename') {
+          language = args[0];
+          filePath = args[1] || args[2] || args[3];
+          content = args[4];
+        } else if (pattern.type === 'comment_filename') {
           [language, filePath, content] = args;
+
+          // Guard bare comment lines (without explicit file:/filename:) so random URLs/comments don't become files.
+          const hasExplicitPrefix = /(?:file|filename|filepath)\s*[:=-]/i.test(match.split(/\r?\n/, 2)[1] || '');
+
+          const isKnownProjectFile =
+            filePath.includes('/') ||
+            /^(?:index\.html|package\.json|tsconfig\.json|vite\.config\.\w+|tailwind\.config\.\w+|postcss\.config\.\w+|app\.(?:tsx|jsx|ts|js)|main\.(?:tsx|jsx|ts|js)|styles?\.(?:css|scss))$/i.test(
+              filePath,
+            );
+
+          if (!hasExplicitPrefix && !isKnownProjectFile) {
+            return match;
+          }
         } else if (pattern.type === 'structured_file') {
           content = args[0];
           language = pattern.regex.source.includes('json') ? 'json' : 'jsx';
@@ -285,7 +340,10 @@ export class EnhancedStreamingMessageParser extends StreamingMessageParser {
         if (!this._hasFileContext(enhanced, match)) {
           // If no clear file context, skip unless it's an explicit file pattern
           const isExplicitFilePattern =
-            pattern.type === 'explicit_create' || pattern.type === 'comment_filename' || pattern.type === 'file_path';
+            pattern.type === 'fence_filename' ||
+            pattern.type === 'explicit_create' ||
+            pattern.type === 'comment_filename' ||
+            pattern.type === 'file_path';
 
           if (!isExplicitFilePattern) {
             return match; // Return original if no context

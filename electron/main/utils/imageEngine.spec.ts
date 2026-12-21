@@ -11,19 +11,32 @@ vi.mock('electron', () => ({
     removeListener: vi.fn(),
     on: vi.fn(),
   },
+  BrowserWindow: {
+    fromWebContents: vi.fn(() => null),
+  },
+  dialog: {
+    showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] })),
+  },
   ipcMain: {
     removeHandler: vi.fn(),
     handle: vi.fn(),
   },
   net: {},
+  shell: {
+    openPath: vi.fn(async () => ''),
+  },
 }));
 
 import {
+  LOCAL_MODEL_CATALOG,
   SD_SERVER_BINARY_CONFIG,
   SD_TURBO_MODEL_CONFIG,
   downloadModelWithResume,
   ensureWindowsServerBinary,
   extractServerBinaryArchive,
+  isSupportedModelFilename,
+  listInstalledModels,
+  selectBestModelForSpecs,
   verifyFileSha256,
 } from './imageEngine';
 
@@ -305,5 +318,103 @@ describe('Electron local SD-Turbo image engine', () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('discovers default and custom .gguf/.safetensors/.ckpt models while ignoring .part files', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nb-models-'));
+    const modelsDir = path.join(tmpDir, 'models');
+    fs.mkdirSync(modelsDir, { recursive: true });
+
+    fs.writeFileSync(path.join(tmpDir, SD_TURBO_MODEL_CONFIG.filename), Buffer.from('TURBO'));
+    fs.writeFileSync(path.join(modelsDir, 'custom-sd15.safetensors'), Buffer.from('CUSTOM15'));
+    fs.writeFileSync(path.join(modelsDir, 'dreamshaper.gguf.part'), Buffer.from('PARTIAL'));
+    fs.writeFileSync(path.join(modelsDir, 'notes.txt'), Buffer.from('IGNORE'));
+
+    try {
+      expect(isSupportedModelFilename('sd_turbo_q4_0.gguf')).toBe(true);
+      expect(isSupportedModelFilename('custom.safetensors')).toBe(true);
+      expect(isSupportedModelFilename('dreamshaper.gguf.part')).toBe(false);
+      expect(isSupportedModelFilename('../escape.gguf')).toBe(false);
+
+      const list = listInstalledModels(tmpDir);
+      expect(list.map((m) => m.filename)).toEqual([SD_TURBO_MODEL_CONFIG.filename, 'custom-sd15.safetensors']);
+      expect(list[0].isDefault).toBe(true);
+      expect(list[0].active).toBe(true);
+      expect(list[1].isDefault).toBe(false);
+      expect(list[1].active).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('auto-selects verified GGUF models matching PC RAM, CPU cores, and free disk space', () => {
+    expect(LOCAL_MODEL_CATALOG.length).toBeGreaterThanOrEqual(4);
+
+    // Every catalog entry must pin a valid HTTPS HuggingFace URL, positive size, and 64-char SHA-256 hex digest.
+    for (const entry of LOCAL_MODEL_CATALOG) {
+      expect(entry.url.startsWith('https://huggingface.co/')).toBe(true);
+      expect(entry.expectedSize).toBeGreaterThan(100_000_000);
+      expect(/^[a-f0-9]{64}$/.test(entry.expectedSha256)).toBe(true);
+    }
+
+    // Low specs -> SD-Turbo Q4
+    expect(
+      selectBestModelForSpecs({
+        totalRamGb: 8,
+        freeRamGb: 3,
+        cpuCores: 4,
+        freeDiskGb: 40,
+        platform: 'win32',
+        arch: 'x64',
+      }).id,
+    ).toBe('sd-turbo-q4');
+
+    // Mid specs -> DreamShaper XL v2 Turbo Q4
+    expect(
+      selectBestModelForSpecs({
+        totalRamGb: 12,
+        freeRamGb: 6,
+        cpuCores: 4,
+        freeDiskGb: 20,
+        platform: 'win32',
+        arch: 'x64',
+      }).id,
+    ).toBe('dreamshaper-xl-turbo-q4');
+
+    // Mid-high specs -> RealVisXL V5.0 Lightning Q4
+    expect(
+      selectBestModelForSpecs({
+        totalRamGb: 16,
+        freeRamGb: 8,
+        cpuCores: 6,
+        freeDiskGb: 25,
+        platform: 'win32',
+        arch: 'x64',
+      }).id,
+    ).toBe('realvisxl-v5-lightning-q4');
+
+    // High workstation specs (24 GB+ RAM, 6+ cores) -> RealVisXL V5.0 Lightning Q8
+    expect(
+      selectBestModelForSpecs({
+        totalRamGb: 24,
+        freeRamGb: 14,
+        cpuCores: 6,
+        freeDiskGb: 100,
+        platform: 'win32',
+        arch: 'x64',
+      }).id,
+    ).toBe('realvisxl-v5-lightning-q8');
+
+    // High RAM but tight disk space -> safely falls back to lightweight SD-Turbo Q4
+    expect(
+      selectBestModelForSpecs({
+        totalRamGb: 32,
+        freeRamGb: 20,
+        cpuCores: 12,
+        freeDiskGb: 3,
+        platform: 'win32',
+        arch: 'x64',
+      }).id,
+    ).toBe('sd-turbo-q4');
   });
 });

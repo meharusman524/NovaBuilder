@@ -1,4 +1,5 @@
 import { withSecurity } from '~/lib/security';
+import { validatePublicHttpUrl } from '~/lib/services/webTools.server';
 
 interface GitLabBranch {
   name: string;
@@ -32,8 +33,28 @@ async function gitlabBranchesLoader({ request }: { request: Request }) {
       return Response.json({ error: 'Project ID is required' }, { status: 400 });
     }
 
+    let safeGitlabOrigin: string;
+
+    try {
+      const parsed = validatePublicHttpUrl(String(gitlabUrl));
+
+      if (parsed.protocol !== 'https:') {
+        return Response.json({ error: 'GitLab URL must use HTTPS' }, { status: 400 });
+      }
+
+      safeGitlabOrigin = parsed.origin;
+    } catch (error) {
+      return Response.json({ error: error instanceof Error ? error.message : 'Invalid GitLab URL' }, { status: 400 });
+    }
+
+    const encodedProjectId = encodeURIComponent(String(projectId).trim());
+
+    if (!encodedProjectId) {
+      return Response.json({ error: 'Invalid Project ID' }, { status: 400 });
+    }
+
     // Fetch branches from GitLab API
-    const branchesUrl = `${gitlabUrl}/api/v4/projects/${projectId}/repository/branches?per_page=100`;
+    const branchesUrl = `${safeGitlabOrigin}/api/v4/projects/${encodedProjectId}/repository/branches?per_page=100`;
 
     const response = await fetch(branchesUrl, {
       headers: {
@@ -66,7 +87,7 @@ async function gitlabBranchesLoader({ request }: { request: Request }) {
     const branches: GitLabBranch[] = await response.json();
 
     // Also fetch project info to get default branch name
-    const projectUrl = `${gitlabUrl}/api/v4/projects/${projectId}`;
+    const projectUrl = `${safeGitlabOrigin}/api/v4/projects/${encodedProjectId}`;
 
     const projectResponse = await fetch(projectUrl, {
       headers: {

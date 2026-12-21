@@ -1,13 +1,44 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { app, ipcMain, net, type BrowserWindow } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, net, shell } from 'electron';
 import JSZip from 'jszip';
+import {
+  DEFAULT_LOCAL_MODEL,
+  LOCAL_MODEL_CATALOG,
+  findCatalogModelByFilename,
+  findCatalogModelById,
+  selectBestModelForSpecs,
+  type LocalModelCatalogEntry,
+  type LocalModelTier,
+  type SystemHardwareSpecs,
+} from '../../../app/lib/blog/localModelCatalog';
+
+export {
+  DEFAULT_LOCAL_MODEL,
+  LOCAL_MODEL_CATALOG,
+  selectBestModelForSpecs,
+  type LocalModelCatalogEntry,
+  type SystemHardwareSpecs,
+};
 
 export type LocalImageEngineStatus = 'ready' | 'optimizing' | 'standard';
+
+export interface LocalImageModelInfo {
+  filename: string;
+  name: string;
+  path: string;
+  sizeBytes: number;
+  isDefault: boolean;
+  active: boolean;
+  catalogId?: string;
+  tier?: LocalModelTier;
+  recommended?: boolean;
+}
 
 export interface LocalImageEngineInfo {
   status: LocalImageEngineStatus;
@@ -16,6 +47,12 @@ export interface LocalImageEngineInfo {
   hasBinary: boolean;
   hasModel: boolean;
   progress?: number;
+  activeModel?: string;
+  lastError?: string;
+  hardwareSpecs?: SystemHardwareSpecs;
+  recommendedModelId?: string;
+  recommendedModelFilename?: string;
+  downloadingModelId?: string;
 }
 
 export const SD_SERVER_BINARY_CONFIG = {
@@ -27,25 +64,30 @@ export const SD_SERVER_BINARY_CONFIG = {
 } as const;
 
 export const SD_TURBO_MODEL_CONFIG = {
-  filename: 'sd_turbo_q4_0.gguf',
-  url: 'https://huggingface.co/samoudi/sd-turbo-gguf/resolve/main/sd_turbo_q4_0.gguf',
-  expectedSize: 1847909248,
-  expectedSha256: 'd069ef2b2d3d5c2465662d706c242a1016db56163c109bd7e3008a94cdd00359',
+  filename: DEFAULT_LOCAL_MODEL.filename,
+  url: DEFAULT_LOCAL_MODEL.url,
+  expectedSize: DEFAULT_LOCAL_MODEL.expectedSize,
+  expectedSha256: DEFAULT_LOCAL_MODEL.expectedSha256,
 } as const;
 
 const LOCAL_HOST = '127.0.0.1';
 const LOCAL_PORT = 7865;
 const BINARY_NAME = process.platform === 'win32' ? 'sd-server.exe' : 'sd-server';
 const REQUIRED_WIN_DLL = 'stable-diffusion.dll';
+const ENGINE_CONFIG_FILE = 'engine-config.json';
+const MODELS_SUBDIR_NAME = 'models';
 
 const MIN_FREE_DISK_BYTES =
   SD_SERVER_BINARY_CONFIG.expectedSize + SD_TURBO_MODEL_CONFIG.expectedSize + 256 * 1024 * 1024;
 
 const ALLOWED_ARCHIVE_EXTENSIONS = new Set(['.dll', '.txt']);
+const SUPPORTED_MODEL_EXTENSIONS = new Set(['.gguf', '.safetensors', '.ckpt']);
 
 let serverProcess: ChildProcess | null = null;
 let currentStatus: LocalImageEngineStatus = 'standard';
 let currentProgress: number | undefined;
+let lastEngineError: string | undefined;
+let downloadingModelId: string | undefined;
 let activeWindow: BrowserWindow | null = null;
 let activeDownloadController: AbortController | null = null;
 let provisioningInFlight = false;
@@ -54,9 +96,180 @@ export function getImageEngineDir(): string {
   return path.join(app.getPath('appData'), 'NovaBuilder', 'image-engine');
 }
 
+export function getImageModelsDir(engineDir: string): string {
+  return path.join(engineDir, MODELS_SUBDIR_NAME);
+}
+
+interface EngineConfigFile {
+  activeModel?: string;
+}
+
+function readEngineConfig(engineDir: string): EngineConfigFile {
+  try {
+    const configPath = path.join(engineDir, ENGINE_CONFIG_FILE);
+
+    if (!fs.existsSync(configPath)) {
+      return {};
+    }
+
+    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as unknown;
+
+    if (parsed && typeof parsed === 'object' && typeof (parsed as EngineConfigFile).activeModel === 'string') {
+      return { activeModel: path.basename((parsed as EngineConfigFile).activeModel!) };
+    }
+  } catch {
+    // Corrupted config safely falls back to default model.
+  }
+
+  return {};
+}
+
+function writeEngineConfig(engineDir: string, next: EngineConfigFile): void {
+  try {
+    fs.mkdirSync(engineDir, { recursive: true });
+    fs.writeFileSync(path.join(engineDir, ENGINE_CONFIG_FILE), JSON.stringify(next, null, 2), 'utf-8');
+  } catch (error) {
+    console.warn('[imageEngine] Failed to persist engine-config.json:', error);
+  }
+}
+
+export function isSupportedModelFilename(filename: string): boolean {
+  const base = path.basename(filename);
+
+  if (!base || base !== filename || base.endsWith('.part')) {
+    return false;
+  }
+
+  const ext = path.extname(base).toLowerCase();
+
+  return SUPPORTED_MODEL_EXTENSIONS.has(ext);
+}
+
+export function detectSystemHardwareSpecs(targetDir: string): SystemHardwareSpecs {
+  const bytesPerGb = 1024 ** 3;
+  const totalRamGb = Math.round((os.totalmem() / bytesPerGb) * 10) / 10;
+  const freeRamGb = Math.round((os.freemem() / bytesPerGb) * 10) / 10;
+  const cpuCores = Math.max(1, os.cpus()?.length || 1);
+
+  let freeDiskGb = 0;
+
+  try {
+    fs.mkdirSync(targetDir, { recursive: true });
+
+    if (typeof fs.statfsSync === 'function') {
+      const stats = fs.statfsSync(targetDir);
+      freeDiskGb = Math.round(((stats.bavail * stats.bsize) / bytesPerGb) * 10) / 10;
+    } else {
+      freeDiskGb = 20;
+    }
+  } catch {
+    freeDiskGb = 20;
+  }
+
+  return {
+    totalRamGb,
+    freeRamGb,
+    cpuCores,
+    freeDiskGb,
+    platform: process.platform,
+    arch: process.arch,
+  };
+}
+
+export function getRecommendedModelForDir(engineDir: string): {
+  specs: SystemHardwareSpecs;
+  model: LocalModelCatalogEntry;
+} {
+  const specs = detectSystemHardwareSpecs(engineDir);
+  const model = selectBestModelForSpecs(specs);
+
+  return { specs, model };
+}
+
+export function listInstalledModels(engineDir: string): LocalImageModelInfo[] {
+  const config = readEngineConfig(engineDir);
+  const { model: recommendedModel } = getRecommendedModelForDir(engineDir);
+  const dirsToScan = [engineDir, getImageModelsDir(engineDir)];
+  const discovered = new Map<string, Omit<LocalImageModelInfo, 'active'>>();
+
+  for (const dir of dirsToScan) {
+    if (!fs.existsSync(dir)) {
+      continue;
+    }
+
+    let entries: fs.Dirent[];
+
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const entry of entries) {
+      if (!entry.isFile() || !isSupportedModelFilename(entry.name)) {
+        continue;
+      }
+
+      const fullPath = path.join(dir, entry.name);
+
+      try {
+        const stat = fs.statSync(fullPath);
+
+        if (stat.size <= 0) {
+          continue;
+        }
+
+        const catalogEntry = findCatalogModelByFilename(entry.name);
+        const isDefault = entry.name === SD_TURBO_MODEL_CONFIG.filename;
+
+        if (!discovered.has(entry.name)) {
+          discovered.set(entry.name, {
+            filename: entry.name,
+            name: catalogEntry ? catalogEntry.label : entry.name.replace(/\.(gguf|safetensors|ckpt)$/i, ''),
+            path: fullPath,
+            sizeBytes: stat.size,
+            isDefault,
+            ...(catalogEntry ? { catalogId: catalogEntry.id, tier: catalogEntry.tier } : {}),
+            recommended: entry.name === recommendedModel.filename,
+          });
+        }
+      } catch {
+        // Ignore unreadable file entry.
+      }
+    }
+  }
+
+  const preferredFilename =
+    config.activeModel && discovered.has(config.activeModel)
+      ? config.activeModel
+      : discovered.has(recommendedModel.filename)
+        ? recommendedModel.filename
+        : discovered.has(SD_TURBO_MODEL_CONFIG.filename)
+          ? SD_TURBO_MODEL_CONFIG.filename
+          : discovered.keys().next().value;
+
+  return Array.from(discovered.values())
+    .sort((a, b) => {
+      if (a.recommended !== b.recommended) {
+        return a.recommended ? -1 : 1;
+      }
+
+      if (a.isDefault !== b.isDefault) {
+        return a.isDefault ? -1 : 1;
+      }
+
+      return a.filename.localeCompare(b.filename);
+    })
+    .map((item) => ({
+      ...item,
+      active: item.filename === preferredFilename,
+    }));
+}
+
 function getInstalledPaths(engineDir: string): {
   binaryPath: string | null;
   modelPath: string | null;
+  activeModelFilename: string;
   targetModelPath: string;
 } {
   const binaryCandidate = path.join(engineDir, BINARY_NAME);
@@ -66,10 +279,16 @@ function getInstalledPaths(engineDir: string): {
 
   const binaryPath = hasExe && hasRequiredDll ? binaryCandidate : null;
 
+  const models = listInstalledModels(engineDir);
+  const activeEntry = models.find((m) => m.active) ?? models[0];
   const targetModelPath = path.join(engineDir, SD_TURBO_MODEL_CONFIG.filename);
-  const modelPath = fs.existsSync(targetModelPath) ? targetModelPath : null;
 
-  return { binaryPath, modelPath, targetModelPath };
+  return {
+    binaryPath,
+    modelPath: activeEntry ? activeEntry.path : null,
+    activeModelFilename: activeEntry ? activeEntry.filename : SD_TURBO_MODEL_CONFIG.filename,
+    targetModelPath,
+  };
 }
 
 /**
@@ -112,9 +331,15 @@ function hasEnoughDiskSpace(targetDir: string, requiredBytes: number): boolean {
   }
 }
 
-function broadcastStatus(next: LocalImageEngineStatus, progress?: number) {
+function broadcastStatus(next: LocalImageEngineStatus, progress?: number, errorMessage?: string) {
   currentStatus = next;
   currentProgress = progress;
+
+  if (errorMessage !== undefined) {
+    lastEngineError = errorMessage || undefined;
+  } else if (next === 'ready') {
+    lastEngineError = undefined;
+  }
 
   if (activeWindow && !activeWindow.isDestroyed()) {
     activeWindow.webContents.send('image-engine:status-changed', getImageEngineInfo());
@@ -148,7 +373,8 @@ async function probeHealth(): Promise<boolean> {
 
 export function getImageEngineInfo(): LocalImageEngineInfo {
   const engineDir = getImageEngineDir();
-  const { binaryPath, modelPath } = getInstalledPaths(engineDir);
+  const { binaryPath, modelPath, activeModelFilename } = getInstalledPaths(engineDir);
+  const { specs, model: recommended } = getRecommendedModelForDir(engineDir);
 
   return {
     status: currentStatus,
@@ -156,7 +382,13 @@ export function getImageEngineInfo(): LocalImageEngineInfo {
     engineDir,
     hasBinary: Boolean(binaryPath),
     hasModel: Boolean(modelPath),
+    activeModel: activeModelFilename,
+    hardwareSpecs: specs,
+    recommendedModelId: recommended.id,
+    recommendedModelFilename: recommended.filename,
     ...(currentProgress !== undefined ? { progress: currentProgress } : {}),
+    ...(lastEngineError ? { lastError: lastEngineError } : {}),
+    ...(downloadingModelId ? { downloadingModelId } : {}),
   };
 }
 
@@ -526,8 +758,45 @@ export async function ensureWindowsServerBinary(options: {
   }
 }
 
+async function stopRunningServerProcess(): Promise<void> {
+  const running = serverProcess;
+
+  if (!running) {
+    return;
+  }
+
+  serverProcess = null;
+
+  await new Promise<void>((resolve) => {
+    let settled = false;
+
+    const finish = () => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+
+    const timer = setTimeout(finish, 2000);
+    running.once('exit', () => {
+      clearTimeout(timer);
+      finish();
+    });
+
+    try {
+      running.kill('SIGTERM');
+    } catch {
+      clearTimeout(timer);
+      finish();
+    }
+  });
+}
+
 async function launchLocalServer(engineDir: string, binaryPath: string, modelPath: string): Promise<void> {
-  broadcastStatus('optimizing', 99);
+  await stopRunningServerProcess();
+  broadcastStatus('optimizing', 99, '');
+
+  const stderrLines: string[] = [];
 
   try {
     // Strictly bind loopback 127.0.0.1:7865 only, with shell disabled and hidden console window.
@@ -535,41 +804,67 @@ async function launchLocalServer(engineDir: string, binaryPath: string, modelPat
       cwd: engineDir,
       shell: false,
       windowsHide: true,
-      stdio: 'ignore',
+      stdio: ['ignore', 'ignore', 'pipe'],
     });
 
     serverProcess = child;
 
-    child.on('exit', () => {
-      if (serverProcess === child) {
-        serverProcess = null;
-        broadcastStatus('standard');
+    child.stderr?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf-8').trim();
+
+      if (!text) {
+        return;
+      }
+
+      for (const line of text.split(/\r?\n/)) {
+        const clean = line.trim();
+
+        if (clean) {
+          stderrLines.push(clean);
+
+          if (stderrLines.length > 15) {
+            stderrLines.shift();
+          }
+        }
       }
     });
 
-    child.on('error', () => {
+    child.on('exit', (code) => {
       if (serverProcess === child) {
         serverProcess = null;
-        broadcastStatus('standard');
+
+        const tail = stderrLines.slice(-2).join(' | ').slice(0, 260);
+
+        const msg =
+          code && code !== 0 ? `sd-server exited (code ${code})${tail ? `: ${tail}` : ''}` : tail || undefined;
+        broadcastStatus('standard', undefined, msg);
       }
     });
 
-    for (let attempt = 0; attempt < 25; attempt += 1) {
+    child.on('error', (err) => {
+      if (serverProcess === child) {
+        serverProcess = null;
+        broadcastStatus('standard', undefined, `Failed to start sd-server: ${err.message}`);
+      }
+    });
+
+    for (let attempt = 0; attempt < 30; attempt += 1) {
       await new Promise((r) => setTimeout(r, 1000));
 
-      if (!serverProcess) {
+      if (!serverProcess || serverProcess !== child) {
         return;
       }
 
       if (await probeHealth()) {
-        broadcastStatus('ready', 100);
+        broadcastStatus('ready', 100, '');
         return;
       }
     }
 
-    broadcastStatus('standard');
-  } catch {
-    broadcastStatus('standard');
+    const tail = stderrLines.slice(-2).join(' | ').slice(0, 240);
+    broadcastStatus('standard', undefined, tail || 'Local sd-server timed out while loading the selected model.');
+  } catch (error) {
+    broadcastStatus('standard', undefined, error instanceof Error ? error.message : 'Unable to launch sd-server.');
   }
 }
 
@@ -583,12 +878,13 @@ async function provisionAndStartSilently(): Promise<void> {
   try {
     // Reuse an already-running loopback server immediately.
     if (await probeHealth()) {
-      broadcastStatus('ready', 100);
+      broadcastStatus('ready', 100, '');
       return;
     }
 
     const engineDir = getImageEngineDir();
     const installedPaths = getInstalledPaths(engineDir);
+    const { specs, model: recommendedModel } = getRecommendedModelForDir(engineDir);
 
     let { binaryPath } = installedPaths;
 
@@ -614,7 +910,7 @@ async function provisionAndStartSilently(): Promise<void> {
       }
 
       if (!binaryPath) {
-        broadcastStatus('standard');
+        broadcastStatus('standard', undefined, 'Could not download or verify sd-server binary.');
         return;
       }
 
@@ -622,10 +918,12 @@ async function provisionAndStartSilently(): Promise<void> {
 
       if (verifiedModelPath) {
         const stat = fs.statSync(verifiedModelPath);
+        const catalogEntry = findCatalogModelByFilename(path.basename(verifiedModelPath));
 
-        const valid =
-          stat.size === SD_TURBO_MODEL_CONFIG.expectedSize &&
-          (await verifyFileSha256(verifiedModelPath, SD_TURBO_MODEL_CONFIG.expectedSha256));
+        const valid = catalogEntry
+          ? stat.size === catalogEntry.expectedSize &&
+            (await verifyFileSha256(verifiedModelPath, catalogEntry.expectedSha256))
+          : stat.size > 0 && isSupportedModelFilename(path.basename(verifiedModelPath));
 
         if (!valid) {
           verifiedModelPath = null;
@@ -633,23 +931,64 @@ async function provisionAndStartSilently(): Promise<void> {
       }
 
       if (!verifiedModelPath) {
+        const targetDir =
+          recommendedModel.filename === DEFAULT_LOCAL_MODEL.filename ? engineDir : getImageModelsDir(engineDir);
+        fs.mkdirSync(targetDir, { recursive: true });
+
+        console.info(
+          `[imageEngine] PC specs (${specs.totalRamGb} GB RAM, ${specs.cpuCores} cores, ${specs.freeDiskGb} GB free) -> auto-selecting ${recommendedModel.filename}`,
+        );
+
+        downloadingModelId = recommendedModel.id;
         broadcastStatus('optimizing', 10);
         verifiedModelPath = await downloadModelWithResume({
-          engineDir,
+          engineDir: targetDir,
+          url: recommendedModel.url,
+          filename: recommendedModel.filename,
+          expectedSize: recommendedModel.expectedSize,
+          expectedSha256: recommendedModel.expectedSha256,
+          minFreeBytes: recommendedModel.expectedSize + 256 * 1024 * 1024,
           signal: controller.signal,
           onProgress: (pct) => broadcastStatus('optimizing', 10 + Math.floor(pct * 0.89)),
         });
+
+        // Graceful fallback to lightweight default SD-Turbo if a higher-tier download fails.
+        if (!verifiedModelPath && recommendedModel.id !== DEFAULT_LOCAL_MODEL.id && !controller.signal.aborted) {
+          console.warn(
+            `[imageEngine] Auto-selected ${recommendedModel.filename} failed; falling back to ${DEFAULT_LOCAL_MODEL.filename}.`,
+          );
+          downloadingModelId = DEFAULT_LOCAL_MODEL.id;
+          verifiedModelPath = await downloadModelWithResume({
+            engineDir,
+            url: DEFAULT_LOCAL_MODEL.url,
+            filename: DEFAULT_LOCAL_MODEL.filename,
+            expectedSize: DEFAULT_LOCAL_MODEL.expectedSize,
+            expectedSha256: DEFAULT_LOCAL_MODEL.expectedSha256,
+            minFreeBytes: MIN_FREE_DISK_BYTES,
+            signal: controller.signal,
+            onProgress: (pct) => broadcastStatus('optimizing', 10 + Math.floor(pct * 0.89)),
+          });
+        }
+
+        downloadingModelId = undefined;
+
+        if (verifiedModelPath) {
+          writeEngineConfig(engineDir, { activeModel: path.basename(verifiedModelPath) });
+        }
       }
 
       if (!verifiedModelPath) {
-        broadcastStatus('standard');
+        broadcastStatus('standard', undefined, 'Auto-selected model download did not finish yet.');
         return;
       }
 
       await launchLocalServer(engineDir, binaryPath, verifiedModelPath);
-    } catch {
-      broadcastStatus('standard');
+    } catch (error) {
+      downloadingModelId = undefined;
+      broadcastStatus('standard', undefined, error instanceof Error ? error.message : undefined);
     } finally {
+      downloadingModelId = undefined;
+
       if (activeDownloadController === controller) {
         activeDownloadController = null;
       }
@@ -659,15 +998,306 @@ async function provisionAndStartSilently(): Promise<void> {
   }
 }
 
+export async function downloadCatalogModel(modelId: string): Promise<{
+  ok: boolean;
+  error?: string;
+  info: LocalImageEngineInfo;
+}> {
+  const entry = findCatalogModelById(modelId);
+
+  if (!entry) {
+    return {
+      ok: false,
+      error: `Unknown catalog model ID: ${modelId}`,
+      info: getImageEngineInfo(),
+    };
+  }
+
+  if (provisioningInFlight) {
+    return {
+      ok: false,
+      error: 'A model download is already in progress. Please wait for it to finish.',
+      info: getImageEngineInfo(),
+    };
+  }
+
+  const engineDir = getImageEngineDir();
+  const targetDir = entry.filename === DEFAULT_LOCAL_MODEL.filename ? engineDir : getImageModelsDir(engineDir);
+  fs.mkdirSync(targetDir, { recursive: true });
+
+  provisioningInFlight = true;
+  downloadingModelId = entry.id;
+
+  const controller = new AbortController();
+  activeDownloadController = controller;
+
+  try {
+    broadcastStatus('optimizing', 0, '');
+
+    const downloadedPath = await downloadModelWithResume({
+      engineDir: targetDir,
+      url: entry.url,
+      filename: entry.filename,
+      expectedSize: entry.expectedSize,
+      expectedSha256: entry.expectedSha256,
+      minFreeBytes: entry.expectedSize + 256 * 1024 * 1024,
+      signal: controller.signal,
+      onProgress: (pct) => broadcastStatus('optimizing', Math.min(98, pct)),
+    });
+
+    if (!downloadedPath) {
+      broadcastStatus('standard', undefined, `Could not download ${entry.shortLabel}. Check disk space or connection.`);
+      return {
+        ok: false,
+        error: `Could not download ${entry.shortLabel}. Check free disk space and network connection.`,
+        info: getImageEngineInfo(),
+      };
+    }
+
+    writeEngineConfig(engineDir, { activeModel: entry.filename });
+
+    const { binaryPath } = getInstalledPaths(engineDir);
+
+    if (binaryPath) {
+      void launchLocalServer(engineDir, binaryPath, downloadedPath);
+    } else {
+      broadcastStatus('standard', undefined, '');
+    }
+
+    return { ok: true, info: getImageEngineInfo() };
+  } finally {
+    downloadingModelId = undefined;
+
+    if (activeDownloadController === controller) {
+      activeDownloadController = null;
+    }
+
+    provisioningInFlight = false;
+  }
+}
+
+export async function selectInstalledModel(filename: string): Promise<LocalImageEngineInfo> {
+  if (typeof filename !== 'string' || !isSupportedModelFilename(filename)) {
+    throw new Error('Invalid model filename. Supported formats: .gguf, .safetensors, .ckpt');
+  }
+
+  const engineDir = getImageEngineDir();
+  const models = listInstalledModels(engineDir);
+  const chosen = models.find((m) => m.filename === filename);
+
+  if (!chosen) {
+    throw new Error(`Model not found: ${filename}`);
+  }
+
+  writeEngineConfig(engineDir, { activeModel: chosen.filename });
+
+  const { binaryPath } = getInstalledPaths(engineDir);
+
+  if (binaryPath) {
+    void launchLocalServer(engineDir, binaryPath, chosen.path);
+  } else {
+    broadcastStatus(currentStatus, currentProgress);
+  }
+
+  return getImageEngineInfo();
+}
+
+export async function importCustomModelFile(
+  sourceFilePath: string,
+): Promise<{ model: LocalImageModelInfo; info: LocalImageEngineInfo }> {
+  const cleanName = path.basename(sourceFilePath);
+
+  if (!isSupportedModelFilename(cleanName)) {
+    throw new Error('Unsupported model file. Please select a .gguf, .safetensors, or .ckpt file.');
+  }
+
+  if (!fs.existsSync(sourceFilePath)) {
+    throw new Error('Selected model file does not exist.');
+  }
+
+  const stat = fs.statSync(sourceFilePath);
+
+  if (!stat.isFile() || stat.size < 1024 * 1024) {
+    throw new Error('Selected file is too small to be a valid Stable Diffusion model.');
+  }
+
+  const engineDir = getImageEngineDir();
+  const modelsDir = getImageModelsDir(engineDir);
+  fs.mkdirSync(modelsDir, { recursive: true });
+
+  const destination = path.join(modelsDir, cleanName);
+  const partDest = `${destination}.part`;
+
+  if (path.resolve(sourceFilePath) !== path.resolve(destination)) {
+    await pipeline(fs.createReadStream(sourceFilePath), fs.createWriteStream(partDest));
+    fs.renameSync(partDest, destination);
+  }
+
+  writeEngineConfig(engineDir, { activeModel: cleanName });
+
+  const { binaryPath } = getInstalledPaths(engineDir);
+
+  if (binaryPath) {
+    void launchLocalServer(engineDir, binaryPath, destination);
+  }
+
+  const models = listInstalledModels(engineDir);
+
+  const imported = models.find((m) => m.filename === cleanName) ?? {
+    filename: cleanName,
+    name: cleanName.replace(/\.(gguf|safetensors|ckpt)$/i, ''),
+    path: destination,
+    sizeBytes: stat.size,
+    isDefault: false,
+    active: true,
+  };
+
+  return {
+    model: imported,
+    info: getImageEngineInfo(),
+  };
+}
+
+function isTrustedIpcSender(senderUrl: string | undefined, trustedOrigin?: string): boolean {
+  if (!trustedOrigin) {
+    return true;
+  }
+
+  if (!senderUrl) {
+    return false;
+  }
+
+  try {
+    return new URL(senderUrl).origin === trustedOrigin;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Registers IPC handlers and silently provisions + launches the verified
  * `sd-server.exe` binary and SD-Turbo Q4_0 engine on 127.0.0.1:7865 in the background.
  */
-export function setupImageEngine(win: BrowserWindow): void {
+export function setupImageEngine(win: BrowserWindow, trustedOrigin?: string): void {
   activeWindow = win;
 
+  const assertTrusted = (event: Electron.IpcMainInvokeEvent) => {
+    const senderUrl = event.senderFrame?.url || event.sender.getURL();
+
+    if (!isTrustedIpcSender(senderUrl, trustedOrigin)) {
+      throw new Error('Unauthorized IPC sender');
+    }
+  };
+
   ipcMain.removeHandler('image-engine:status');
-  ipcMain.handle('image-engine:status', () => getImageEngineInfo());
+  ipcMain.handle('image-engine:status', (event) => {
+    assertTrusted(event);
+    return getImageEngineInfo();
+  });
+
+  ipcMain.removeHandler('image-engine:list-models');
+  ipcMain.handle('image-engine:list-models', (event) => {
+    assertTrusted(event);
+
+    const engineDir = getImageEngineDir();
+    const models = listInstalledModels(engineDir);
+    const { specs, model: recommendedModel } = getRecommendedModelForDir(engineDir);
+    const activeModel = models.find((m) => m.active)?.filename ?? recommendedModel.filename;
+
+    return {
+      models,
+      activeModel,
+      engineDir,
+      modelsDir: getImageModelsDir(engineDir),
+      hardwareSpecs: specs,
+      recommendedModelId: recommendedModel.id,
+      recommendedModelFilename: recommendedModel.filename,
+      catalog: LOCAL_MODEL_CATALOG,
+    };
+  });
+
+  ipcMain.removeHandler('image-engine:download-model');
+  ipcMain.handle('image-engine:download-model', async (event, modelId: unknown) => {
+    assertTrusted(event);
+
+    if (typeof modelId !== 'string' || !findCatalogModelById(modelId)) {
+      return {
+        ok: false,
+        error: 'Unsupported model ID.',
+        info: getImageEngineInfo(),
+      };
+    }
+
+    return downloadCatalogModel(modelId);
+  });
+
+  ipcMain.removeHandler('image-engine:select-model');
+  ipcMain.handle('image-engine:select-model', async (event, filename: unknown) => {
+    assertTrusted(event);
+
+    if (typeof filename !== 'string') {
+      throw new Error('Model filename must be a string');
+    }
+
+    return selectInstalledModel(filename);
+  });
+
+  ipcMain.removeHandler('image-engine:import-model');
+  ipcMain.handle('image-engine:import-model', async (event) => {
+    assertTrusted(event);
+
+    const parentWindow = BrowserWindow.fromWebContents(event.sender) ?? activeWindow;
+
+    const dialogResult = parentWindow
+      ? await dialog.showOpenDialog(parentWindow, {
+          title: 'Add Local Image Model (.gguf / .safetensors / .ckpt)',
+          properties: ['openFile'],
+          filters: [{ name: 'Stable Diffusion Models', extensions: ['gguf', 'safetensors', 'ckpt'] }],
+        })
+      : await dialog.showOpenDialog({
+          title: 'Add Local Image Model (.gguf / .safetensors / .ckpt)',
+          properties: ['openFile'],
+          filters: [{ name: 'Stable Diffusion Models', extensions: ['gguf', 'safetensors', 'ckpt'] }],
+        });
+
+    if (dialogResult.canceled || dialogResult.filePaths.length === 0) {
+      return { canceled: true };
+    }
+
+    try {
+      const imported = await importCustomModelFile(dialogResult.filePaths[0]);
+      return {
+        canceled: false,
+        ...imported,
+      };
+    } catch (error) {
+      return {
+        canceled: false,
+        error: error instanceof Error ? error.message : 'Failed to import model file.',
+      };
+    }
+  });
+
+  ipcMain.removeHandler('image-engine:open-folder');
+  ipcMain.handle('image-engine:open-folder', async (event) => {
+    assertTrusted(event);
+
+    const modelsDir = getImageModelsDir(getImageEngineDir());
+    fs.mkdirSync(modelsDir, { recursive: true });
+
+    const err = await shell.openPath(modelsDir);
+
+    return { ok: !err, path: modelsDir, ...(err ? { error: err } : {}) };
+  });
+
+  ipcMain.removeHandler('image-engine:restart');
+  ipcMain.handle('image-engine:restart', async (event) => {
+    assertTrusted(event);
+    await stopRunningServerProcess();
+    void provisionAndStartSilently();
+
+    return getImageEngineInfo();
+  });
 
   app.removeListener('before-quit', stopImageEngine);
   app.on('before-quit', stopImageEngine);

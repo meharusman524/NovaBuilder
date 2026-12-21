@@ -55,19 +55,28 @@ async function githubBranchesLoader({ request, context }: { request: Request; co
       githubToken =
         apiKeys.GITHUB_API_KEY ||
         apiKeys.VITE_GITHUB_ACCESS_TOKEN ||
+        context?.cloudflare?.env?.GITHUB_ACCESS_TOKEN ||
         context?.cloudflare?.env?.GITHUB_TOKEN ||
         context?.cloudflare?.env?.VITE_GITHUB_ACCESS_TOKEN ||
+        process.env.GITHUB_ACCESS_TOKEN ||
         process.env.GITHUB_TOKEN ||
         process.env.VITE_GITHUB_ACCESS_TOKEN ||
         '';
+    }
+
+    if (!/^[A-Za-z0-9._-]+$/.test(owner) || !/^[A-Za-z0-9._-]+$/.test(repo)) {
+      return Response.json({ error: 'Invalid owner or repo parameter' }, { status: 400 });
     }
 
     if (!githubToken) {
       return Response.json({ error: 'GitHub token not found' }, { status: 401 });
     }
 
+    const encodedOwner = encodeURIComponent(owner);
+    const encodedRepo = encodeURIComponent(repo);
+
     // First, get repository info to know the default branch
-    const repoResponse = await fetch(`https://api.github.com/repos/${owner}/${repo}`, {
+    const repoResponse = await fetch(`https://api.github.com/repos/${encodedOwner}/${encodedRepo}`, {
       headers: {
         Accept: 'application/vnd.github.v3+json',
         Authorization: `Bearer ${githubToken}`,
@@ -91,13 +100,16 @@ async function githubBranchesLoader({ request, context }: { request: Request; co
     const defaultBranch = repoInfo.default_branch;
 
     // Fetch branches
-    const branchesResponse = await fetch(`https://api.github.com/repos/${owner}/${repo}/branches?per_page=100`, {
-      headers: {
-        Accept: 'application/vnd.github.v3+json',
-        Authorization: `Bearer ${githubToken}`,
-        'User-Agent': 'NovaBuilder-app',
+    const branchesResponse = await fetch(
+      `https://api.github.com/repos/${encodedOwner}/${encodedRepo}/branches?per_page=100`,
+      {
+        headers: {
+          Accept: 'application/vnd.github.v3+json',
+          Authorization: `Bearer ${githubToken}`,
+          'User-Agent': 'NovaBuilder-app',
+        },
       },
-    });
+    );
 
     if (!branchesResponse.ok) {
       throw new Error(`Failed to fetch branches: ${branchesResponse.status}`);

@@ -37,18 +37,24 @@ export async function loadServerBuild(): Promise<any> {
 // serve assets built by vite.
 export async function serveAsset(req: Request, assetsPath: string): Promise<Response | undefined> {
   const url = new URL(req.url);
-  const fullPath = path.join(assetsPath, decodeURIComponent(url.pathname));
-  console.log('Serving asset, path:', fullPath);
+  let decodedPath: string;
 
-  if (!fullPath.startsWith(assetsPath)) {
-    console.log('Path is outside assets directory:', fullPath);
-    return;
+  try {
+    decodedPath = decodeURIComponent(url.pathname);
+  } catch {
+    return undefined;
   }
 
-  const stat = await fs.stat(fullPath).catch((err) => {
-    console.log('Failed to stat file:', fullPath, err);
+  const resolvedAssetsPath = path.resolve(assetsPath);
+  const fullPath = path.resolve(resolvedAssetsPath, `.${decodedPath}`);
+  const relative = path.relative(resolvedAssetsPath, fullPath);
+
+  if (relative.startsWith('..') || path.isAbsolute(relative)) {
+    console.log('Path is outside assets directory');
     return undefined;
-  });
+  }
+
+  const stat = await fs.stat(fullPath).catch(() => undefined);
 
   if (!stat?.isFile()) {
     console.log('Not a file:', fullPath);

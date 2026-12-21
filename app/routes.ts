@@ -21,6 +21,7 @@ export default [
   { file: 'routes/webcontainer.preview.$id.tsx', path: '/webcontainer/preview/:id' },
   { file: 'routes/auth.blogger.callback.ts', id: 'auth-blogger-callback', path: '/auth/blogger/callback' },
   { file: 'routes/auth.blogger.callback.ts', id: 'auth-blogger-callback-slash', path: '/auth/blogger/callback/' },
+  { file: 'routes/api.blog.blogger-oauth.config.ts', path: '/api/blog/blogger-oauth/config' },
   { file: 'routes/api.blog.blogger-oauth.url.ts', path: '/api/blog/blogger-oauth/url' },
   { file: 'routes/api.blog.blogger-oauth.status.ts', path: '/api/blog/blogger-oauth/status' },
   { file: 'routes/api.blog.blogger-oauth.disconnect.ts', path: '/api/blog/blogger-oauth/disconnect' },

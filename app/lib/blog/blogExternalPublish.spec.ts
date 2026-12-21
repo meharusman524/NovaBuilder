@@ -518,4 +518,150 @@ describe('WordPress & Blogger external publishing and exports', () => {
       vi.stubGlobal('fetch', originalFetch);
     }
   });
+
+  it('stores custom Blogger OAuth credentials via HttpOnly config cookie, enforces Origin CSRF, never leaks secrets, and clears cleanly', async () => {
+    const { action: configAction } = await import('~/routes/api.blog.blogger-oauth.config');
+    const { loader: oauthUrlLoader } = await import('~/routes/api.blog.blogger-oauth.url');
+    const { loader: oauthStatusLoader } = await import('~/routes/api.blog.blogger-oauth.status');
+    const { action: lookupAction } = await import('~/routes/api.blog.blogger-lookup');
+
+    const cfEnv = {
+      APP_URL: 'https://preview.example.run.app',
+    };
+
+    // Unconfigured without env or config cookie should return 400 with OAuth App Setup guidance (not nonexistent Settings > Secrets)
+    const unconfiguredRes = await oauthUrlLoader({
+      request: new Request('https://preview.example.run.app/api/blog/blogger-oauth/url'),
+      context: { cloudflare: { env: cfEnv } },
+    } as never);
+    expect(unconfiguredRes.status).toBe(400);
+
+    const unconfiguredJson = (await unconfiguredRes.json()) as { error: string; configured: boolean };
+    expect(unconfiguredJson.configured).toBe(false);
+    expect(unconfiguredJson.error).toContain('OAuth App Setup');
+    expect(unconfiguredJson.error).not.toContain('Settings > Secrets');
+
+    // Cross-origin POST must be rejected with 403
+    const badOriginRes = await configAction({
+      request: new Request('https://preview.example.run.app/api/blog/blogger-oauth/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example.com' },
+        body: JSON.stringify({
+          clientId: 'custom-client.apps.googleusercontent.com',
+          clientSecret: 'GOCSPX-super-secret',
+        }),
+      }),
+      context: { cloudflare: { env: cfEnv } },
+    } as never);
+    expect(badOriginRes.status).toBe(403);
+
+    // Same-origin POST stores config server-side and returns HttpOnly SameSite=None cookie without leaking clientSecret
+    const saveRes = await configAction({
+      request: new Request('https://preview.example.run.app/api/blog/blogger-oauth/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://preview.example.run.app' },
+        body: JSON.stringify({
+          clientId: 'custom-client.apps.googleusercontent.com',
+          clientSecret: 'GOCSPX-super-secret',
+          apiKey: 'AIzaCustomLookupKey',
+        }),
+      }),
+      context: { cloudflare: { env: cfEnv } },
+    } as never);
+    expect(saveRes.status).toBe(200);
+
+    const saveText = await saveRes.text();
+    expect(saveText).not.toContain('GOCSPX-super-secret');
+    expect(saveText).not.toContain('AIzaCustomLookupKey');
+
+    const saveJson = JSON.parse(saveText) as {
+      ok: boolean;
+      configured: boolean;
+      usingCustomCredentials: boolean;
+      hasApiKey: boolean;
+      callbackUrl: string;
+    };
+    expect(saveJson.ok).toBe(true);
+    expect(saveJson.configured).toBe(true);
+    expect(saveJson.usingCustomCredentials).toBe(true);
+    expect(saveJson.hasApiKey).toBe(true);
+    expect(saveJson.callbackUrl).toBe('https://preview.example.run.app/auth/blogger/callback');
+
+    const cfgSetCookie = saveRes.headers.get('Set-Cookie') || '';
+    const cfgMatch = cfgSetCookie.match(/oauth_blogger_cfg=([^;]+)/);
+    expect(cfgMatch?.[1]).toBeTruthy();
+    expect(cfgSetCookie).toContain('HttpOnly');
+    expect(cfgSetCookie).toContain('SameSite=None');
+    expect(cfgSetCookie).toContain('Secure');
+
+    const cfgCookie = `oauth_blogger_cfg=${cfgMatch![1]}`;
+
+    // Status and URL endpoints now see configured: true with the custom clientId
+    const statusRes = await oauthStatusLoader({
+      request: new Request('https://preview.example.run.app/api/blog/blogger-oauth/status', {
+        headers: { Cookie: cfgCookie },
+      }),
+      context: { cloudflare: { env: cfEnv } },
+    } as never);
+    const statusJson = (await statusRes.json()) as {
+      configured: boolean;
+      usingCustomCredentials: boolean;
+      hasApiKey: boolean;
+    };
+    expect(statusJson.configured).toBe(true);
+    expect(statusJson.usingCustomCredentials).toBe(true);
+    expect(statusJson.hasApiKey).toBe(true);
+
+    const urlRes = await oauthUrlLoader({
+      request: new Request('https://preview.example.run.app/api/blog/blogger-oauth/url', {
+        headers: { Cookie: cfgCookie },
+      }),
+      context: { cloudflare: { env: cfEnv } },
+    } as never);
+    expect(urlRes.status).toBe(200);
+
+    const urlJson = (await urlRes.json()) as { url: string };
+    expect(urlJson.url).toContain('client_id=custom-client.apps.googleusercontent.com');
+
+    // POST /api/blog/blogger-lookup also accepts inline apiKey in JSON body
+    const originalFetch = globalThis.fetch;
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ id: '55667788', name: 'POST Lookup Blog', url: 'https://postlookup.blogspot.com/' }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const lookupRes = await lookupAction({
+        request: new Request('https://preview.example.run.app/api/blog/blogger-lookup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: 'https://postlookup.blogspot.com', apiKey: 'AIzaInlineKey' }),
+        }),
+        context: { cloudflare: { env: cfEnv } },
+      } as never);
+      expect(lookupRes.status).toBe(200);
+
+      const lookupData = (await lookupRes.json()) as { id: string };
+      expect(lookupData.id).toBe('55667788');
+    } finally {
+      vi.stubGlobal('fetch', originalFetch);
+    }
+
+    // DELETE clears saved credentials
+    const clearRes = await configAction({
+      request: new Request('https://preview.example.run.app/api/blog/blogger-oauth/config', {
+        method: 'DELETE',
+        headers: { Cookie: cfgCookie, Origin: 'https://preview.example.run.app' },
+      }),
+      context: { cloudflare: { env: cfEnv } },
+    } as never);
+    expect(clearRes.status).toBe(200);
+
+    const clearJson = (await clearRes.json()) as { configured: boolean; usingCustomCredentials: boolean };
+    expect(clearJson.configured).toBe(false);
+    expect(clearJson.usingCustomCredentials).toBe(false);
+  });
 });

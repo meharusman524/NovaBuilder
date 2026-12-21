@@ -3,46 +3,26 @@ import { toast } from 'react-toastify';
 import { logStore } from './logs';
 import type { VercelConnectionState } from '~/types/vercel';
 
-// Auto-connect using environment variable
-const envToken = import.meta.env?.VITE_VERCEL_ACCESS_TOKEN;
-
-// Initialize with stored connection or defaults
+// Server-side Vercel credentials are resolved via /api/vercel-user and never bundled into client JS.
 const storedConnection = typeof window !== 'undefined' ? localStorage.getItem('vercel_connection') : null;
 
 let initialConnection: VercelConnectionState;
 
 if (storedConnection) {
   try {
-    const parsed = JSON.parse(storedConnection);
-
-    // If we have a stored connection but no user and no token, clear it and use env token
-    if (!parsed.user && !parsed.token && envToken) {
-      console.log('Vercel store: Clearing incomplete saved connection, using env token');
-
-      if (typeof window !== 'undefined') {
-        localStorage.removeItem('vercel_connection');
-      }
-
-      initialConnection = {
-        user: null,
-        token: envToken,
-        stats: undefined,
-      };
-    } else {
-      initialConnection = parsed;
-    }
+    initialConnection = JSON.parse(storedConnection) as VercelConnectionState;
   } catch (error) {
     console.error('Error parsing saved Vercel connection:', error);
     initialConnection = {
       user: null,
-      token: envToken || '',
+      token: '',
       stats: undefined,
     };
   }
 } else {
   initialConnection = {
     user: null,
-    token: envToken || '',
+    token: '',
     stats: undefined,
   };
 }
@@ -62,43 +42,26 @@ export const updateVercelConnection = (updates: Partial<VercelConnectionState>) 
   }
 };
 
-// Auto-connect using environment token
+// Auto-connect using server-side credentials via /api/vercel-user (never exposes env token to client JS)
 export async function autoConnectVercel() {
-  console.log('autoConnectVercel called, envToken exists:', !!envToken);
-
-  if (!envToken) {
-    console.error('No Vercel token found in environment');
-    return { success: false, error: 'No Vercel token found in environment' };
-  }
-
   try {
-    console.log('Setting isConnecting to true');
     isConnecting.set(true);
 
-    // Test the connection
-    console.log('Making API call to Vercel');
-
-    const response = await fetch('https://api.vercel.com/v2/user', {
-      headers: {
-        Authorization: `Bearer ${envToken}`,
-        'Content-Type': 'application/json',
-      },
-    });
-
-    console.log('Vercel API response status:', response.status);
+    const response = await fetch('/api/vercel-user');
 
     if (!response.ok) {
+      if (response.status === 401) {
+        return { success: false, error: 'No Vercel token configured on server' };
+      }
+
       throw new Error(`Vercel API error: ${response.status}`);
     }
 
     const userData = (await response.json()) as any;
-    console.log('Vercel API response userData:', userData);
 
-    // Update connection
-    console.log('Updating Vercel connection');
     updateVercelConnection({
       user: userData.user || userData,
-      token: envToken,
+      token: '',
     });
 
     logStore.logInfo('Auto-connected to Vercel', {
@@ -106,15 +69,27 @@ export async function autoConnectVercel() {
       message: `Auto-connected to Vercel as ${userData.user?.username || userData.username}`,
     });
 
-    // Fetch stats
-    console.log('Fetching Vercel stats');
-    await fetchVercelStats(envToken);
+    const projectsResponse = await fetch('/api/vercel-user', {
+      method: 'POST',
+      body: new URLSearchParams({ action: 'get_projects' }),
+    });
 
-    console.log('Vercel auto-connection successful');
+    if (projectsResponse.ok) {
+      const projectsData = (await projectsResponse.json()) as { projects?: any[]; totalProjects?: number };
+      const projects = projectsData.projects || [];
+      updateVercelConnection({
+        ...vercelConnection.get(),
+        stats: {
+          projects,
+          totalProjects: projectsData.totalProjects ?? projects.length,
+          lastUpdated: new Date().toISOString(),
+        },
+      });
+    }
 
     return { success: true };
   } catch (error) {
-    console.error('Failed to auto-connect to Vercel:', error);
+    console.error('Failed to auto-connect to Vercel:', error instanceof Error ? error.message : 'Unknown error');
     logStore.logError(`Vercel auto-connection failed: ${error instanceof Error ? error.message : 'Unknown error'}`, {
       type: 'system',
       message: 'Vercel auto-connection failed',
@@ -125,18 +100,13 @@ export async function autoConnectVercel() {
       error: error instanceof Error ? error.message : 'Unknown error',
     };
   } finally {
-    console.log('Setting isConnecting to false');
     isConnecting.set(false);
   }
 }
 
 export function initializeVercelConnection() {
-  // Auto-connect using environment variable if available
-  const envToken = import.meta.env?.VITE_VERCEL_ACCESS_TOKEN;
-
-  if (envToken && !vercelConnection.get().token) {
-    updateVercelConnection({ token: envToken });
-    fetchVercelStats(envToken).catch(console.error);
+  if (!vercelConnection.get().user && !vercelConnection.get().token) {
+    void autoConnectVercel();
   }
 }
 

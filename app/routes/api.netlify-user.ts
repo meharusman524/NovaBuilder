@@ -9,8 +9,13 @@ async function netlifyUserLoader({ request, context }: { request: Request; conte
 
     // Try to get Netlify token from various sources
     const netlifyToken =
+      apiKeys.NETLIFY_TOKEN ||
       apiKeys.VITE_NETLIFY_ACCESS_TOKEN ||
+      context?.cloudflare?.env?.NETLIFY_TOKEN ||
+      context?.cloudflare?.env?.NETLIFY_ACCESS_TOKEN ||
       context?.cloudflare?.env?.VITE_NETLIFY_ACCESS_TOKEN ||
+      process.env.NETLIFY_TOKEN ||
+      process.env.NETLIFY_ACCESS_TOKEN ||
       process.env.VITE_NETLIFY_ACCESS_TOKEN;
 
     if (!netlifyToken) {
@@ -76,8 +81,13 @@ async function netlifyUserAction({ request, context }: { request: Request; conte
 
     // Try to get Netlify token from various sources
     const netlifyToken =
+      apiKeys.NETLIFY_TOKEN ||
       apiKeys.VITE_NETLIFY_ACCESS_TOKEN ||
+      context?.cloudflare?.env?.NETLIFY_TOKEN ||
+      context?.cloudflare?.env?.NETLIFY_ACCESS_TOKEN ||
       context?.cloudflare?.env?.VITE_NETLIFY_ACCESS_TOKEN ||
+      process.env.NETLIFY_TOKEN ||
+      process.env.NETLIFY_ACCESS_TOKEN ||
       process.env.VITE_NETLIFY_ACCESS_TOKEN;
 
     if (!netlifyToken) {

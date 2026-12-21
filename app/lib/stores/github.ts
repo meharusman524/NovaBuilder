@@ -5,15 +5,27 @@ import type { GitHubConnectionState } from '~/types/GitHub';
 // Initialize with stored connection or defaults
 const storedConnection = typeof window !== 'undefined' ? localStorage.getItem('github_connection') : null;
 
-const initialConnection: GitHubConnectionState = storedConnection
-  ? JSON.parse(storedConnection)
-  : {
-      user: null,
-      token: '',
-      metadata: {
-        tokenType: 'classic',
-      },
-    };
+function loadInitialGitHubConnection(): GitHubConnectionState {
+  if (storedConnection) {
+    try {
+      return JSON.parse(storedConnection) as GitHubConnectionState;
+    } catch {
+      if (typeof window !== 'undefined') {
+        localStorage.removeItem('github_connection');
+      }
+    }
+  }
+
+  return {
+    user: null,
+    token: '',
+    metadata: {
+      tokenType: 'classic',
+    },
+  };
+}
+
+const initialConnection: GitHubConnectionState = loadInitialGitHubConnection();
 
 export const githubConnection = atom<GitHubConnectionState>(initialConnection);
 export const isConnecting = atom<boolean>(false);

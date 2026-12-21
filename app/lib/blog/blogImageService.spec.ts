@@ -272,4 +272,109 @@ describe('self-contained blogImageService', () => {
     const jpeg = 'data:image/jpeg;base64,/9j/4AAQSkZJRg==';
     expect(await convertDataUrlToJpegDataUrl(jpeg)).toBe(jpeg);
   });
+
+  it('skips /api/blog/images completely when engineMode is explicitly canvas', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await generateBlogImage({
+      prompt: 'Canvas Only Graphic',
+      slug: 'canvas-only',
+      style: 'minimal-illustration',
+      mode: 'cover',
+      engineMode: 'canvas',
+      saveToProject: false,
+    });
+
+    expect(result.source).toBe('canvas');
+    expect(result.dataUrl.startsWith('data:image/')).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('throws an explicit error instead of silently falling back to canvas when engineMode is local-engine and engine fails', async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        available: false,
+        status: 'standard',
+        fallback: 'canvas',
+        error: 'Local AI image engine is not running yet on 127.0.0.1:7865.',
+      }),
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      generateBlogImage({
+        prompt: 'Strict Local AI Test',
+        slug: 'strict-local-ai',
+        style: 'editorial-photo',
+        mode: 'cover',
+        engineMode: 'local-engine',
+        saveToProject: false,
+      }),
+    ).rejects.toThrow('Local AI image engine is not running yet');
+  });
+
+  it('applies model-specific steps, cfg_scale, and sampler_name for RealVisXL Lightning and LCM models', async () => {
+    const capturedPayloads: Array<Record<string, unknown>> = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+
+      if (url.endsWith('/sdapi/v1/sd-models')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ title: 'realvisxl-v5.0-lightning-Q4_K_S.gguf' }],
+        } as Response;
+      }
+
+      if (url.endsWith('/sdapi/v1/txt2img')) {
+        capturedPayloads.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>);
+
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ images: ['aW1hZ2U='] }),
+        } as Response;
+      }
+
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await blogImagesAction({
+      request: new Request('http://localhost:3000/api/blog/images', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'generate', query: 'Photorealistic desk', mode: 'cover', seed: 11 }),
+      }),
+    } as never);
+
+    await blogImagesAction({
+      request: new Request('http://localhost:3000/api/blog/images', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'generate',
+          query: 'Editorial sketch',
+          mode: 'section',
+          modelFilename: 'dreamshaper-7-lcm-q4_0.gguf',
+          seed: 12,
+        }),
+      }),
+    } as never);
+
+    expect(capturedPayloads[0]).toMatchObject({
+      steps: 6,
+      cfg_scale: 1.5,
+      sampler_name: 'euler',
+    });
+    expect(capturedPayloads[1]).toMatchObject({
+      steps: 6,
+      cfg_scale: 1.5,
+      sampler_name: 'lcm',
+    });
+  });
 });

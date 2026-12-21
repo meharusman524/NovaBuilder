@@ -658,4 +658,90 @@ describe('BlogStudioModal UI & publishing flows', () => {
       }),
     );
   });
+
+  it('opens inline OAuth App Setup when Blogger OAuth is unconfigured and saves credentials without writing secrets to localStorage', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = String(input);
+
+      if (urlStr.includes('/api/blog/blogger-oauth/status')) {
+        return {
+          ok: true,
+          json: async () => ({
+            configured: false,
+            usingCustomCredentials: false,
+            hasApiKey: false,
+            callbackUrl: 'https://ais.example.run.app/auth/blogger/callback',
+            connected: false,
+            hasRefreshToken: false,
+            blogs: [],
+          }),
+        } as Response;
+      }
+
+      if (urlStr.includes('/api/blog/blogger-oauth/url')) {
+        return {
+          ok: false,
+          status: 400,
+          json: async () => ({
+            configured: false,
+            callbackUrl: 'https://ais.example.run.app/auth/blogger/callback',
+            error: 'Google Blogger OAuth credentials are not configured yet. Open "OAuth App Setup" to enter them.',
+          }),
+        } as Response;
+      }
+
+      if (urlStr.includes('/api/blog/blogger-oauth/config') && init?.method === 'POST') {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            configured: true,
+            usingCustomCredentials: true,
+            hasApiKey: false,
+            callbackUrl: 'https://ais.example.run.app/auth/blogger/callback',
+          }),
+        } as Response;
+      }
+
+      return { ok: true, json: async () => ({}) } as Response;
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <MemoryRouter>
+        <BlogStudioModal open={true} onClose={vi.fn()} initialTopic="Blogger OAuth Config Test" />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'WordPress & Blogger' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Connect Google Blogger (OAuth)' }));
+
+    // Unconfigured 400 opens the inline Google Cloud OAuth App Setup card with Redirect URI
+    const redirectUriInput = (await screen.findByLabelText(/Authorized Redirect URI/)) as HTMLInputElement;
+    expect(redirectUriInput.value).toBe('https://ais.example.run.app/auth/blogger/callback');
+
+    fireEvent.change(screen.getByLabelText('Google OAuth Client ID'), {
+      target: { value: 'my-client.apps.googleusercontent.com' },
+    });
+    fireEvent.change(screen.getByLabelText('Google OAuth Client Secret'), {
+      target: { value: 'GOCSPX-secret-value' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save OAuth Credentials' }));
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/blog/blogger-oauth/config',
+        expect.objectContaining({
+          method: 'POST',
+          credentials: 'include',
+        }),
+      );
+      expect(screen.getByRole('button', { name: 'Connect Google Blogger' })).toBeTruthy();
+    });
+
+    // Ensure secrets were never persisted to localStorage
+    const allLocalStorage = JSON.stringify(localStorage);
+    expect(allLocalStorage).not.toContain('GOCSPX-secret-value');
+    expect(allLocalStorage).not.toContain('my-client.apps.googleusercontent.com');
+  });
 });

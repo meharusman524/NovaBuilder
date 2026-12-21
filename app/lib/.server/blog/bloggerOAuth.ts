@@ -5,10 +5,13 @@ const STATE_TTL_MS = 10 * 60 * 1000;
 const MAX_PENDING_STATES = 1000;
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_SESSIONS = 2000;
+const CONFIG_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const MAX_CUSTOM_CONFIGS = 1000;
 
 export const BLOGGER_OAUTH_SCOPE = 'https://www.googleapis.com/auth/blogger';
 export const BLOGGER_STATE_COOKIE_NAME = 'oauth_blogger_state_nonce';
 export const BLOGGER_SESSION_COOKIE_NAME = 'oauth_blogger_session';
+export const BLOGGER_CONFIG_COOKIE_NAME = 'oauth_blogger_cfg';
 export const BLOGGER_CALLBACK_PATH = '/auth/blogger/callback';
 
 export interface BloggerBlogSummary {
@@ -21,6 +24,7 @@ export interface BloggerBlogSummary {
 interface PendingBloggerStateEntry {
   nonceHash: string;
   expiresAt: number;
+  configId?: string;
 }
 
 export interface BloggerOAuthSessionEntry {
@@ -28,17 +32,87 @@ export interface BloggerOAuthSessionEntry {
   refreshToken?: string;
   expiresAt: number;
   sessionExpiresAt: number;
+  configId?: string;
+}
+
+export interface BloggerOAuthCustomConfigEntry {
+  clientId: string;
+  clientSecret: string;
+  apiKey?: string;
+  expiresAt: number;
 }
 
 const globalStore = globalThis as typeof globalThis & {
   __bloggerOAuthPendingStates?: Map<string, PendingBloggerStateEntry>;
   __bloggerOAuthSessions?: Map<string, BloggerOAuthSessionEntry>;
+  __bloggerOAuthCustomConfigs?: Map<string, BloggerOAuthCustomConfigEntry>;
 };
 
 const pendingStates = (globalStore.__bloggerOAuthPendingStates ??= new Map());
 const sessions = (globalStore.__bloggerOAuthSessions ??= new Map());
+const customConfigs = (globalStore.__bloggerOAuthCustomConfigs ??= new Map());
 
-export function getBloggerEnv(cloudflareEnv?: Record<string, unknown>) {
+export function saveBloggerCustomConfig(
+  configId: string,
+  creds: { clientId: string; clientSecret: string; apiKey?: string },
+): BloggerOAuthCustomConfigEntry {
+  const now = Date.now();
+
+  for (const [key, entry] of customConfigs.entries()) {
+    if (entry.expiresAt <= now) {
+      customConfigs.delete(key);
+    }
+  }
+
+  while (customConfigs.size >= MAX_CUSTOM_CONFIGS) {
+    const oldestKey = customConfigs.keys().next().value;
+
+    if (!oldestKey) {
+      break;
+    }
+
+    customConfigs.delete(oldestKey);
+  }
+
+  const entry: BloggerOAuthCustomConfigEntry = {
+    clientId: creds.clientId,
+    clientSecret: creds.clientSecret,
+    apiKey: creds.apiKey || undefined,
+    expiresAt: now + CONFIG_TTL_MS,
+  };
+
+  customConfigs.set(configId, entry);
+
+  return entry;
+}
+
+export function getBloggerCustomConfig(configId: string | undefined): BloggerOAuthCustomConfigEntry | null {
+  if (!configId) {
+    return null;
+  }
+
+  const entry = customConfigs.get(configId);
+
+  if (!entry) {
+    return null;
+  }
+
+  if (entry.expiresAt <= Date.now()) {
+    customConfigs.delete(configId);
+
+    return null;
+  }
+
+  return entry;
+}
+
+export function deleteBloggerCustomConfig(configId: string | undefined): void {
+  if (configId) {
+    customConfigs.delete(configId);
+  }
+}
+
+export function getBloggerEnv(cloudflareEnv?: Record<string, unknown>, request?: Request, overrideConfigId?: string) {
   const staticProcessEnv: Record<string, string | undefined> =
     typeof process !== 'undefined'
       ? {
@@ -64,9 +138,23 @@ export function getBloggerEnv(cloudflareEnv?: Record<string, unknown>) {
     return typeof procValue === 'string' ? procValue.trim() : '';
   };
 
-  const clientId = readVar('GOOGLE_BLOGGER_CLIENT_ID') || readVar('GOOGLE_CLIENT_ID');
-  const clientSecret = readVar('GOOGLE_BLOGGER_CLIENT_SECRET') || readVar('GOOGLE_CLIENT_SECRET');
-  const apiKey = readVar('GOOGLE_BLOGGER_API_KEY');
+  const envBloggerClientId = readVar('GOOGLE_BLOGGER_CLIENT_ID');
+  const envBloggerClientSecret = readVar('GOOGLE_BLOGGER_CLIENT_SECRET');
+  const envBloggerApiKey = readVar('GOOGLE_BLOGGER_API_KEY');
+  const envGoogleClientId = readVar('GOOGLE_CLIENT_ID');
+  const envGoogleClientSecret = readVar('GOOGLE_CLIENT_SECRET');
+
+  const requestConfigId = overrideConfigId || (request ? readBloggerCookies(request).configId : undefined);
+  const customConfig = getBloggerCustomConfig(requestConfigId);
+
+  const clientId = envBloggerClientId || customConfig?.clientId || envGoogleClientId;
+  const clientSecret = envBloggerClientSecret || customConfig?.clientSecret || envGoogleClientSecret;
+  const apiKey = envBloggerApiKey || customConfig?.apiKey || '';
+
+  const usingCustomCredentials = Boolean(
+    (!envBloggerClientId || !envBloggerClientSecret) && customConfig?.clientId && customConfig?.clientSecret,
+  );
+
   const rawAppUrl = readVar('APP_URL') || readVar('VITE_PUBLIC_APP_URL') || 'http://localhost:3000';
   const appUrl = rawAppUrl.replace(/\/+$/, '');
 
@@ -76,6 +164,7 @@ export function getBloggerEnv(cloudflareEnv?: Record<string, unknown>) {
     apiKey,
     appUrl,
     configured: Boolean(clientId && clientSecret),
+    usingCustomCredentials,
   };
 }
 
@@ -99,7 +188,7 @@ function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
-export function createBloggerOAuthState(): { state: string; nonce: string } {
+export function createBloggerOAuthState(configId?: string): { state: string; nonce: string } {
   const now = Date.now();
 
   for (const [key, entry] of pendingStates.entries()) {
@@ -123,37 +212,49 @@ export function createBloggerOAuthState(): { state: string; nonce: string } {
   pendingStates.set(state, {
     nonceHash: sha256Hex(nonce),
     expiresAt: now + STATE_TTL_MS,
+    configId,
   });
 
   return { state, nonce };
 }
 
-export function consumeBloggerOAuthState(incomingState: string | undefined, cookieNonce: string | undefined): boolean {
+export function consumeBloggerOAuthStateDetails(
+  incomingState: string | undefined,
+  cookieNonce: string | undefined,
+): { valid: boolean; configId?: string } {
   if (!incomingState || !cookieNonce) {
-    return false;
+    return { valid: false };
   }
 
   const entry = pendingStates.get(incomingState);
 
   if (!entry) {
-    return false;
+    return { valid: false };
   }
 
   pendingStates.delete(incomingState);
 
   if (entry.expiresAt <= Date.now()) {
-    return false;
+    return { valid: false };
   }
 
   const expectedBuf = Buffer.from(entry.nonceHash, 'utf8');
   const actualBuf = Buffer.from(sha256Hex(cookieNonce), 'utf8');
 
-  return expectedBuf.length === actualBuf.length && crypto.timingSafeEqual(expectedBuf, actualBuf);
+  if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
+    return { valid: false };
+  }
+
+  return { valid: true, configId: entry.configId };
+}
+
+export function consumeBloggerOAuthState(incomingState: string | undefined, cookieNonce: string | undefined): boolean {
+  return consumeBloggerOAuthStateDetails(incomingState, cookieNonce).valid;
 }
 
 export function saveBloggerSession(
   sessionId: string,
-  tokens: { accessToken: string; refreshToken?: string; expiresInSec?: number },
+  tokens: { accessToken: string; refreshToken?: string; expiresInSec?: number; configId?: string },
 ): BloggerOAuthSessionEntry {
   const now = Date.now();
 
@@ -181,6 +282,7 @@ export function saveBloggerSession(
     refreshToken: tokens.refreshToken || existing?.refreshToken,
     expiresAt: now + expiresInMs,
     sessionExpiresAt: now + SESSION_TTL_MS,
+    configId: tokens.configId || existing?.configId,
   };
 
   sessions.set(sessionId, entry);
@@ -201,6 +303,7 @@ export function getBloggerSession(sessionId: string | undefined): BloggerOAuthSe
 
   if (entry.sessionExpiresAt <= Date.now()) {
     sessions.delete(sessionId);
+
     return null;
   }
 
@@ -213,11 +316,13 @@ export function deleteBloggerSession(sessionId: string | undefined): void {
   }
 }
 
-export function readBloggerCookies(request: Request): { stateNonce?: string; sessionId?: string } {
+export function readBloggerCookies(request: Request): { stateNonce?: string; sessionId?: string; configId?: string } {
   const cookies = parseCookies(request.headers.get('Cookie'));
+
   return {
     stateNonce: cookies[BLOGGER_STATE_COOKIE_NAME],
     sessionId: cookies[BLOGGER_SESSION_COOKIE_NAME],
+    configId: cookies[BLOGGER_CONFIG_COOKIE_NAME],
   };
 }
 
@@ -229,13 +334,25 @@ export function buildBloggerSessionCookieHeader(sessionId: string, maxAgeSec = 3
   return `${BLOGGER_SESSION_COOKIE_NAME}=${encodeURIComponent(sessionId)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None`;
 }
 
+export function buildBloggerConfigCookieHeader(configId: string, maxAgeSec = 30 * 24 * 60 * 60): string {
+  return `${BLOGGER_CONFIG_COOKIE_NAME}=${encodeURIComponent(configId)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None`;
+}
+
 export async function refreshBloggerAccessToken(
   sessionId: string,
   env: { clientId: string; clientSecret: string },
 ): Promise<BloggerOAuthSessionEntry | null> {
   const entry = getBloggerSession(sessionId);
 
-  if (!entry || !entry.refreshToken || !env.clientId || !env.clientSecret) {
+  if (!entry || !entry.refreshToken) {
+    return null;
+  }
+
+  const fallbackConfig = getBloggerCustomConfig(entry.configId);
+  const clientId = env.clientId || fallbackConfig?.clientId || '';
+  const clientSecret = env.clientSecret || fallbackConfig?.clientSecret || '';
+
+  if (!clientId || !clientSecret) {
     return null;
   }
 
@@ -248,8 +365,8 @@ export async function refreshBloggerAccessToken(
     body: new URLSearchParams({
       grant_type: 'refresh_token',
       refresh_token: entry.refreshToken,
-      client_id: env.clientId,
-      client_secret: env.clientSecret,
+      client_id: clientId,
+      client_secret: clientSecret,
     }),
   });
 
@@ -272,6 +389,7 @@ export async function refreshBloggerAccessToken(
     accessToken: payload.access_token,
     refreshToken: payload.refresh_token || entry.refreshToken,
     expiresInSec: payload.expires_in,
+    configId: entry.configId,
   });
 }
 

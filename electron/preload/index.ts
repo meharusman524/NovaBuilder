@@ -1,20 +1,32 @@
 import { ipcRenderer, contextBridge, type IpcRendererEvent } from 'electron';
 
-console.debug('start preload.', ipcRenderer);
+const ALLOWED_RECEIVE_CHANNELS = new Set(['ping', 'image-engine:status-changed']);
 
 const ipc = {
-  invoke(...args: any[]) {
+  invoke(...args: unknown[]) {
+    if (args.length > 8) {
+      return Promise.reject(new Error('Too many IPC arguments'));
+    }
+
     return ipcRenderer.invoke('ipcTest', ...args);
   },
-  // eslint-disable-next-line @typescript-eslint/no-unsafe-function-type
-  on(channel: string, func: Function) {
-    const f = (event: IpcRendererEvent, ...args: any[]) => func(...[event, ...args]);
-    console.debug('register listener', channel, f);
-    ipcRenderer.on(channel, f);
+  on(channel: string, func: (...args: unknown[]) => void) {
+    if (!ALLOWED_RECEIVE_CHANNELS.has(channel)) {
+      throw new Error(`IPC channel is not allowed: ${channel}`);
+    }
+
+    if (typeof func !== 'function') {
+      throw new TypeError('IPC listener must be a function');
+    }
+
+    const listener = (_event: IpcRendererEvent, ...args: unknown[]) => {
+      func(...args);
+    };
+
+    ipcRenderer.on(channel, listener);
 
     return () => {
-      console.debug('remove listener', channel, f);
-      ipcRenderer.removeListener(channel, f);
+      ipcRenderer.removeListener(channel, listener);
     };
   },
 };
@@ -23,10 +35,56 @@ contextBridge.exposeInMainWorld('ipc', ipc);
 
 contextBridge.exposeInMainWorld('imageEngine', {
   getStatus: () => ipcRenderer.invoke('image-engine:status'),
-  onStatusChange: (callback: (info: { status: 'ready' | 'optimizing' | 'standard'; progress?: number }) => void) => {
+  listModels: () => ipcRenderer.invoke('image-engine:list-models'),
+  selectModel: (filename: string) => ipcRenderer.invoke('image-engine:select-model', filename),
+  downloadModel: (modelId: string) => ipcRenderer.invoke('image-engine:download-model', modelId),
+  importModel: () => ipcRenderer.invoke('image-engine:import-model'),
+  openModelsFolder: () => ipcRenderer.invoke('image-engine:open-folder'),
+  restartEngine: () => ipcRenderer.invoke('image-engine:restart'),
+  onStatusChange: (
+    callback: (info: {
+      status: 'ready' | 'optimizing' | 'standard';
+      progress?: number;
+      port?: number;
+      activeModel?: string;
+      lastError?: string;
+      recommendedModelId?: string;
+      recommendedModelFilename?: string;
+      downloadingModelId?: string;
+      hardwareSpecs?: {
+        totalRamGb: number;
+        freeRamGb: number;
+        cpuCores: number;
+        freeDiskGb: number;
+        platform: string;
+        arch: string;
+      };
+    }) => void,
+  ) => {
+    if (typeof callback !== 'function') {
+      throw new TypeError('Status callback must be a function');
+    }
+
     const listener = (
       _event: IpcRendererEvent,
-      info: { status: 'ready' | 'optimizing' | 'standard'; progress?: number },
+      info: {
+        status: 'ready' | 'optimizing' | 'standard';
+        progress?: number;
+        port?: number;
+        activeModel?: string;
+        lastError?: string;
+        recommendedModelId?: string;
+        recommendedModelFilename?: string;
+        downloadingModelId?: string;
+        hardwareSpecs?: {
+          totalRamGb: number;
+          freeRamGb: number;
+          cpuCores: number;
+          freeDiskGb: number;
+          platform: string;
+          arch: string;
+        };
+      },
     ) => {
       callback(info);
     };

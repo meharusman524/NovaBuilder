@@ -12,7 +12,7 @@ export async function action({ request, context }: ActionFunctionArgs) {
     return Response.json({ error: 'Method not allowed' }, { status: 405 });
   }
 
-  const env = getBloggerEnv(context?.cloudflare?.env as unknown as Record<string, unknown> | undefined);
+  const env = getBloggerEnv(context?.cloudflare?.env as unknown as Record<string, unknown> | undefined, request);
   const originHeader = request.headers.get('Origin');
 
   if (!isAllowedBloggerOrigin(originHeader, env.appUrl)) {
