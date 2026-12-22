@@ -664,4 +664,218 @@ describe('WordPress & Blogger external publishing and exports', () => {
     expect(clearJson.configured).toBe(false);
     expect(clearJson.usingCustomCredentials).toBe(false);
   });
+
+  it('infers live HTTPS/HTTP request origin when APP_URL is unset, uses SameSite=Lax on HTTP, persists credentials across restarts, and publishes with OAuth even when an API Key is also provided', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+
+    const { action: configAction } = await import('~/routes/api.blog.blogger-oauth.config');
+    const { loader: oauthUrlLoader } = await import('~/routes/api.blog.blogger-oauth.url');
+    const { loader: oauthCallbackLoader } = await import('~/routes/auth.blogger.callback');
+    const { loader: oauthStatusLoader } = await import('~/routes/api.blog.blogger-oauth.status');
+    const { resetBloggerOAuthCacheForTests } = await import('~/lib/.server/blog/bloggerOAuth');
+
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'novabuilder-blogger-oauth-'));
+    const storePath = path.join(tempDir, 'blogger-oauth.json');
+    const prevStoreEnv = process.env.NOVABUILDER_BLOGGER_OAUTH_STORE;
+    const prevAppUrl = process.env.APP_URL;
+    const prevPublicAppUrl = process.env.VITE_PUBLIC_APP_URL;
+    const originalFetch = globalThis.fetch;
+
+    process.env.NOVABUILDER_BLOGGER_OAUTH_STORE = storePath;
+    delete process.env.APP_URL;
+    delete process.env.VITE_PUBLIC_APP_URL;
+    resetBloggerOAuthCacheForTests();
+
+    try {
+      // 1. Live HTTPS preview origin inferred automatically from request when APP_URL is unset
+      const liveSaveRes = await configAction({
+        request: new Request('https://ais-live.example.run.app/api/blog/blogger-oauth/config', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: 'https://ais-live.example.run.app',
+            'X-Forwarded-Proto': 'https',
+            'X-Forwarded-Host': 'ais-live.example.run.app',
+          },
+          body: JSON.stringify({
+            clientId: 'live-client.apps.googleusercontent.com',
+            clientSecret: 'GOCSPX-live-secret',
+          }),
+        }),
+        context: { cloudflare: { env: {} } },
+      } as never);
+      expect(liveSaveRes.status).toBe(200);
+
+      const liveSaveJson = (await liveSaveRes.json()) as { callbackUrl: string };
+      expect(liveSaveJson.callbackUrl).toBe('https://ais-live.example.run.app/auth/blogger/callback');
+
+      // 2. Local HTTP emits SameSite=Lax without Secure so localhost / Electron stores cookies properly
+      const httpSaveRes = await configAction({
+        request: new Request('http://localhost:3000/api/blog/blogger-oauth/config', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: 'http://localhost:3000',
+            Host: 'localhost:3000',
+          },
+          body: JSON.stringify({
+            clientId: 'local-client.apps.googleusercontent.com',
+            clientSecret: 'GOCSPX-local-secret',
+          }),
+        }),
+        context: { cloudflare: { env: {} } },
+      } as never);
+      expect(httpSaveRes.status).toBe(200);
+
+      const httpCookieHeader = httpSaveRes.headers.get('Set-Cookie') || '';
+      const cfgMatch = httpCookieHeader.match(/oauth_blogger_cfg=([^;]+)/);
+      expect(cfgMatch?.[1]).toBeTruthy();
+      expect(httpCookieHeader).toContain('HttpOnly');
+      expect(httpCookieHeader).toContain('SameSite=Lax');
+      expect(httpCookieHeader).not.toContain('; Secure');
+
+      const cfgCookie = `oauth_blogger_cfg=${cfgMatch![1]}`;
+
+      // Complete OAuth callback to store a session
+      const urlRes = await oauthUrlLoader({
+        request: new Request('http://localhost:3000/api/blog/blogger-oauth/url', {
+          headers: { Cookie: cfgCookie, Host: 'localhost:3000' },
+        }),
+        context: { cloudflare: { env: {} } },
+      } as never);
+
+      const urlJson = (await urlRes.json()) as { url: string };
+      const oauthState = new URL(urlJson.url).searchParams.get('state') || '';
+      const stateNonceMatch = (urlRes.headers.get('Set-Cookie') || '').match(/oauth_blogger_state_nonce=([^;]+)/);
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr = String(input);
+
+        if (urlStr === 'https://oauth2.googleapis.com/token') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              access_token: 'ya29.persisted_access',
+              refresh_token: '1//persisted_refresh',
+              expires_in: 3600,
+            }),
+          } as Response;
+        }
+
+        if (urlStr === 'https://www.googleapis.com/blogger/v3/users/self/blogs') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              items: [{ id: '777888999', name: 'Persisted Blog', url: 'https://persisted.blogspot.com/' }],
+            }),
+          } as Response;
+        }
+
+        if (urlStr === 'https://www.googleapis.com/blogger/v3/blogs/777888999/posts/?isDraft=true') {
+          const authHeader = (init?.headers as Record<string, string>)?.Authorization;
+          expect(authHeader).toBe('Bearer ya29.persisted_access');
+
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              id: 'post-oauth-plus-apikey',
+              url: 'https://persisted.blogspot.com/2026/12/test.html',
+              status: 'DRAFT',
+            }),
+          } as Response;
+        }
+
+        throw new Error(`Unexpected fetch URL: ${urlStr}`);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const cbRes = await oauthCallbackLoader({
+        request: new Request(
+          `http://localhost:3000/auth/blogger/callback?code=code-persist&state=${encodeURIComponent(oauthState)}`,
+          {
+            headers: {
+              Host: 'localhost:3000',
+              Cookie: `${cfgCookie}; oauth_blogger_state_nonce=${stateNonceMatch![1]}`,
+            },
+          },
+        ),
+        context: { cloudflare: { env: {} } },
+      } as never);
+      expect(cbRes.status).toBe(200);
+
+      const sessionMatch = (cbRes.headers.get('Set-Cookie') || '').match(/oauth_blogger_session=([^;]+)/);
+      const sessionCookie = `oauth_blogger_session=${sessionMatch![1]}`;
+
+      // 3. Simulate server restart by clearing in-memory Maps and verifying disk rehydration
+      resetBloggerOAuthCacheForTests();
+      expect(fs.existsSync(storePath)).toBe(true);
+
+      const statusAfterRestart = await oauthStatusLoader({
+        request: new Request('http://localhost:3000/api/blog/blogger-oauth/status', {
+          headers: { Host: 'localhost:3000', Cookie: `${cfgCookie}; ${sessionCookie}` },
+        }),
+        context: { cloudflare: { env: {} } },
+      } as never);
+      const statusJson = (await statusAfterRestart.json()) as {
+        configured: boolean;
+        connected: boolean;
+        hasRefreshToken: boolean;
+        blogs: Array<{ id: string }>;
+      };
+      expect(statusJson.configured).toBe(true);
+      expect(statusJson.connected).toBe(true);
+      expect(statusJson.hasRefreshToken).toBe(true);
+      expect(statusJson.blogs[0]?.id).toBe('777888999');
+
+      // 4. Publishing still sends Bearer OAuth token even when an apiKey is also present in the request
+      const publishRes = await bloggerAction({
+        request: new Request('http://localhost:3000/api/blog/publish-blogger', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Host: 'localhost:3000',
+            Origin: 'http://localhost:3000',
+            Cookie: `${cfgCookie}; ${sessionCookie}`,
+          },
+          body: JSON.stringify({
+            blogId: '777888999',
+            apiKey: 'AIzaReadOnlyKeyPresentToo',
+            isDraft: true,
+            title: 'OAuth With API Key Coexistence',
+            contentHtml: '<p>Published cleanly</p>',
+          }),
+        }),
+        context: { cloudflare: { env: {} } },
+      } as never);
+      expect(publishRes.status).toBe(200);
+    } finally {
+      vi.stubGlobal('fetch', originalFetch);
+      resetBloggerOAuthCacheForTests();
+
+      if (prevStoreEnv === undefined) {
+        delete process.env.NOVABUILDER_BLOGGER_OAUTH_STORE;
+      } else {
+        process.env.NOVABUILDER_BLOGGER_OAUTH_STORE = prevStoreEnv;
+      }
+
+      if (prevAppUrl === undefined) {
+        delete process.env.APP_URL;
+      } else {
+        process.env.APP_URL = prevAppUrl;
+      }
+
+      if (prevPublicAppUrl === undefined) {
+        delete process.env.VITE_PUBLIC_APP_URL;
+      } else {
+        process.env.VITE_PUBLIC_APP_URL = prevPublicAppUrl;
+      }
+
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

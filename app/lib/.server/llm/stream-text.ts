@@ -8,6 +8,7 @@ import {
 import { withAgentStreamDeadlines, withAgentToolCallRecovery, withProviderParameterFallback } from './agent-stream';
 import { MAX_TOKENS, PROVIDER_COMPLETION_LIMITS, isReasoningModel, type FileMap } from './constants';
 import { prepareModelMessages } from './model-messages';
+import { trimOllamaPromptContext } from './ollama-context-trimmer';
 import { withDevelopmentCommentaryWorkstyle } from './prompt-workstyle';
 import { createFilesContext, extractPropertiesFromMessage } from './utils';
 import { toSafeStreamErrorMessage } from '~/lib/.server/api/errors';
@@ -565,7 +566,9 @@ export async function streamText(props: {
 
   const useLocalOllamaSystemPrompt = Boolean(isOllamaProvider && ollamaConfig?.useLocalSystemPrompt);
 
-  const resolvedSystemPrompt = useLocalOllamaSystemPrompt
+  const isLocalBuildModel = isOllamaProvider || provider.name === 'LMStudio' || isOpenAILikeProvider;
+
+  const baseSystemPrompt = useLocalOllamaSystemPrompt
     ? chatMode === 'discuss'
       ? OLLAMA_LOCAL_CHAT_PROMPT
       : [OLLAMA_LOCAL_SYSTEM_PROMPT, additionalSystemInstructions]
@@ -574,6 +577,33 @@ export async function streamText(props: {
     : [chatMode === 'build' ? systemPrompt : discussPrompt(), additionalSystemInstructions]
         .filter((instruction): instruction is string => typeof instruction === 'string' && instruction.length > 0)
         .join('\n\n');
+
+  const resolvedSystemPrompt =
+    chatMode === 'build' && isLocalBuildModel && !useLocalOllamaSystemPrompt
+      ? `${baseSystemPrompt}\n\nLOCAL MODEL FILE-WRITING RULE (MANDATORY): NEVER paste source code blocks or explanations of code in chat. Write every file directly into the project using project_write_file (or <boltArtifact><boltAction type="file" filePath="...">).`
+      : baseSystemPrompt;
+
+  const ollamaTrimResult =
+    isOllamaProvider && ollamaConfig
+      ? trimOllamaPromptContext({
+          systemPrompt: resolvedSystemPrompt,
+          messages: processedMessages as Array<Record<string, any> & { role: string }>,
+          numCtx: ollamaConfig.numCtx,
+          configuredMaxOutput: safeMaxTokens,
+          trimEnabled: ollamaConfig.contextTrimming,
+        })
+      : undefined;
+
+  if (ollamaTrimResult && ollamaTrimResult.stats.savedTokens > 0) {
+    logger.info(
+      `Ollama GPU context trim applied: saved ~${ollamaTrimResult.stats.savedTokens} tokens (${ollamaTrimResult.stats.estimatedInputTokensBefore} -> ${ollamaTrimResult.stats.estimatedInputTokensAfter}, num_ctx=${ollamaTrimResult.stats.numCtx}, maxOutputTokens=${ollamaTrimResult.maxOutputTokens})`,
+    );
+  }
+
+  const finalSystemPrompt = ollamaTrimResult ? ollamaTrimResult.systemPrompt : resolvedSystemPrompt;
+  const finalProcessedMessages = ollamaTrimResult ? ollamaTrimResult.messages : processedMessages;
+
+  const effectiveTokenParams = ollamaTrimResult ? { maxOutputTokens: ollamaTrimResult.maxOutputTokens } : tokenParams;
 
   const existingProviderOptions =
     forwardedOptions.providerOptions && typeof forwardedOptions.providerOptions === 'object'
@@ -615,11 +645,19 @@ export async function streamText(props: {
 
   let modelRequestStartedAt: number | undefined;
 
+  const hasToolDefinitions = Boolean(forwardedOptions.tools && Object.keys(forwardedOptions.tools).length > 0);
+  const recoverAutoTextTools = chatMode === 'build' && hasToolDefinitions;
+
+  const wrappedModel =
+    onToolCallRetry || recoverAutoTextTools
+      ? withAgentToolCallRecovery(boundedModel, onToolCallRetry ?? (() => undefined), { recoverAutoTextTools })
+      : boundedModel;
+
   const streamParams = {
-    model: onToolCallRetry ? withAgentToolCallRecovery(boundedModel, onToolCallRetry) : boundedModel,
-    system: resolvedSystemPrompt,
-    ...tokenParams,
-    messages: await prepareModelMessages(processedMessages as UIMessage[]),
+    model: wrappedModel,
+    system: finalSystemPrompt,
+    ...effectiveTokenParams,
+    messages: await prepareModelMessages(finalProcessedMessages as UIMessage[]),
     ...forwardedOptions,
     ...openAILikeRequestOptions,
     ...ollamaRequestOptions,

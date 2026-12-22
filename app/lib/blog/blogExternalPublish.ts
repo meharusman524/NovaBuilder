@@ -1,5 +1,6 @@
-import { getDefaultCoverImage, slugifyTitle } from '~/lib/blog/blogDraftStore';
-import type { BlogArticleDraft, BlogSection } from '~/types/blog';
+import { slugifyTitle } from '~/lib/blog/blogDraftStore';
+import { renderBloggerPostLayoutHtml } from '~/lib/blog/blogPostTemplates';
+import type { BlogArticleDraft, BloggerLayoutId } from '~/types/blog';
 
 export interface WordPressPublishParams {
   siteUrl: string;
@@ -24,6 +25,7 @@ export interface BloggerPublishParams {
   scheduledAt?: string;
   labels?: string[];
   includeCoverImage?: boolean;
+  layoutId?: BloggerLayoutId;
 }
 
 export interface BloggerPublishResult {
@@ -47,15 +49,6 @@ function escapeCdata(value: string): string {
   return value.replace(/]]>/g, ']]]]><![CDATA[>');
 }
 
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
 export function toSafeHttpUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
 
@@ -76,92 +69,17 @@ export function toSafeHttpUrl(rawUrl: string): string {
   return '';
 }
 
-function renderInlineMarkdown(text: string): string {
-  let escaped = escapeHtml(text);
-  escaped = escaped.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
-  escaped = escaped.replace(/\*(.+?)\*/g, '<em>$1</em>');
-  escaped = escaped.replace(/`([^`]+)`/g, '<code>$1</code>');
-
-  return escaped;
-}
-
-function renderSectionBodyHtml(body: string): string {
-  const blocks = body
-    .split(/\n{2,}/)
-    .map((block) => block.trim())
-    .filter(Boolean);
-
-  return blocks
-    .map((block) => {
-      const lines = block.split('\n').map((line) => line.trim());
-
-      if (lines.every((line) => /^[-*]\s+/.test(line))) {
-        const items = lines
-          .map((line) => `  <li>${renderInlineMarkdown(line.replace(/^[-*]\s+/, ''))}</li>`)
-          .join('\n');
-        return `<ul>\n${items}\n</ul>`;
-      }
-
-      return lines
-        .map((line) => {
-          if (line.startsWith('### ')) {
-            return `<h3>${renderInlineMarkdown(line.slice(4))}</h3>`;
-          }
-
-          if (/^[-*]\s+/.test(line)) {
-            return `<p>• ${renderInlineMarkdown(line.replace(/^[-*]\s+/, ''))}</p>`;
-          }
-
-          return `<p>${renderInlineMarkdown(line)}</p>`;
-        })
-        .join('\n');
-    })
-    .join('\n');
-}
-
 /**
  * Generates clean, theme-friendly HTML suitable for pasting into Blogger's
  * HTML View editor or submitting via WordPress REST API / Blogger API v3.
+ * Respects `draft.bloggerLayout` (or an explicit `layoutOverride`).
  */
-export function compileDraftToExternalPostHtml(draft: BlogArticleDraft, includeCoverImage = true): string {
-  const safeCover = toSafeHttpUrl(draft.coverImage || getDefaultCoverImage(draft.slug));
-  const parts: string[] = [];
-
-  if (includeCoverImage && safeCover) {
-    parts.push(
-      `<p><img src="${escapeHtml(safeCover)}" alt="${escapeHtml(draft.title)}" style="max-width:100%;height:auto;border-radius:8px;" /></p>`,
-    );
-  }
-
-  if (draft.excerpt.trim()) {
-    parts.push(`<p><em>${renderInlineMarkdown(draft.excerpt.trim())}</em></p>`);
-  }
-
-  draft.sections.forEach((section: BlogSection) => {
-    if (section.heading.trim()) {
-      parts.push(`<h2>${renderInlineMarkdown(section.heading.trim())}</h2>`);
-    }
-
-    const safeSectionImage = section.imageUrl ? toSafeHttpUrl(section.imageUrl) : '';
-
-    if (safeSectionImage) {
-      const altText = section.imageCaption?.trim() || section.heading.trim() || draft.title || 'Article illustration';
-
-      const captionHtml = section.imageCaption?.trim()
-        ? `<figcaption style="font-size:0.875em;color:#64748b;margin-top:6px;">${escapeHtml(section.imageCaption.trim())}</figcaption>`
-        : '';
-
-      parts.push(
-        `<figure style="margin:18px 0;"><img src="${escapeHtml(safeSectionImage)}" alt="${escapeHtml(altText)}" style="max-width:100%;height:auto;border-radius:8px;display:block;" />${captionHtml}</figure>`,
-      );
-    }
-
-    if (section.body.trim()) {
-      parts.push(renderSectionBodyHtml(section.body));
-    }
-  });
-
-  return parts.join('\n\n') + '\n';
+export function compileDraftToExternalPostHtml(
+  draft: BlogArticleDraft,
+  includeCoverImage = true,
+  layoutOverride?: BloggerLayoutId,
+): string {
+  return renderBloggerPostLayoutHtml(draft, layoutOverride, includeCoverImage);
 }
 
 /**
@@ -334,7 +252,7 @@ export async function publishDraftToBlogger(
       isDraft: params.isDraft,
       scheduledAt: !params.isDraft && params.scheduledAt ? params.scheduledAt : undefined,
       title: draft.title.trim() || 'Untitled Article',
-      contentHtml: compileDraftToExternalPostHtml(draft, includeCover),
+      contentHtml: compileDraftToExternalPostHtml(draft, includeCover, params.layoutId),
       labels,
     }),
   });

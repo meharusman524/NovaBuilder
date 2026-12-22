@@ -6,16 +6,19 @@ import {
   ExternalLink,
   FileCode2,
   KeyRound,
+  LayoutTemplate,
   Link2,
   Loader2,
+  RefreshCw,
   Rocket,
   Search,
 } from 'lucide-react';
-import React, { Suspense, lazy, useState } from 'react';
+import React, { Suspense, lazy, useRef, useState } from 'react';
 import { toast } from 'react-toastify';
 import type { GuidePlatform } from '~/components/blog/PublishGuideSection';
 import { saveBloggerSitePrefs, saveWordPressSitePrefs } from '~/lib/blog/blogDraftStore';
-import type { BlogArticleDraft } from '~/types/blog';
+import { BLOGGER_LAYOUT_PRESETS, getBloggerLayoutPresetById } from '~/lib/blog/blogPostTemplates';
+import type { BlogArticleDraft, BloggerLayoutId } from '~/types/blog';
 
 const LazyPublishGuideSection = lazy(() =>
   import('~/components/blog/PublishGuideSection').then((mod) => ({ default: mod.PublishGuideSection })),
@@ -69,9 +72,12 @@ export interface BlogExternalPublishTabProps {
   setBloggerClientSecretInput: (val: string) => void;
   bloggerOAuthConfigBusy: boolean;
   onSaveBloggerOAuthConfig: () => void;
+  onSaveAndConnectBloggerOAuth?: () => void;
   onClearBloggerOAuthConfig: () => void;
   bloggerOAuthConnected: boolean;
   bloggerHasRefreshToken: boolean;
+  bloggerOAuthSessionExpired?: boolean;
+  bloggerHasServerApiKey?: boolean;
   bloggerOAuthBlogs: Array<{ id: string; name: string; url: string }>;
   bloggerOAuthBusy: boolean;
   bloggerLookupBusy: boolean;
@@ -88,9 +94,12 @@ export interface BlogExternalPublishTabProps {
   bloggerPublishedUrl: string | null;
   onDownloadBloggerXml: () => void;
   onConnectBloggerOAuth: () => void;
+  onRefreshBloggerOAuthStatus?: () => void;
   onDisconnectBloggerOAuth: () => void;
   onLookupBloggerByUrl: () => void;
   onPublishBlogger: () => void;
+  onSelectBloggerLayout?: (layoutId: BloggerLayoutId) => void;
+  onOpenTemplatesAndLayouts?: () => void;
 }
 
 export function BlogExternalPublishTab({
@@ -137,9 +146,12 @@ export function BlogExternalPublishTab({
   setBloggerClientSecretInput,
   bloggerOAuthConfigBusy,
   onSaveBloggerOAuthConfig,
+  onSaveAndConnectBloggerOAuth,
   onClearBloggerOAuthConfig,
   bloggerOAuthConnected,
   bloggerHasRefreshToken,
+  bloggerOAuthSessionExpired = false,
+  bloggerHasServerApiKey = false,
   bloggerOAuthBlogs,
   bloggerOAuthBusy,
   bloggerLookupBusy,
@@ -156,11 +168,26 @@ export function BlogExternalPublishTab({
   bloggerPublishedUrl,
   onDownloadBloggerXml,
   onConnectBloggerOAuth,
+  onRefreshBloggerOAuthStatus,
   onDisconnectBloggerOAuth,
   onLookupBloggerByUrl,
   onPublishBlogger,
+  onSelectBloggerLayout,
+  onOpenTemplatesAndLayouts,
 }: BlogExternalPublishTabProps) {
   const [copiedRedirectUri, setCopiedRedirectUri] = useState(false);
+  const bloggerTokenInputRef = useRef<HTMLInputElement | null>(null);
+
+  const hasManualToken = Boolean(bloggerToken.trim());
+  const isBloggerAuthReady = bloggerOAuthConnected || hasManualToken;
+  const isOAuthAppReady = bloggerOAuthConfigured || hasManualToken;
+  const isTargetBlogReady = Boolean(bloggerBlogId.trim());
+  const trimmedClientIdInput = bloggerClientIdInput.trim();
+
+  const showClientIdFormatHint =
+    Boolean(trimmedClientIdInput) && !trimmedClientIdInput.endsWith('.apps.googleusercontent.com');
+
+  const onlyApiKeyEntered = !isBloggerAuthReady && (Boolean(bloggerApiKey.trim()) || bloggerHasServerApiKey);
 
   const resolvedCallbackUrl =
     bloggerOAuthCallbackUrl ||
@@ -345,6 +372,43 @@ export function BlogExternalPublishTab({
             </button>
           </div>
 
+          <div className="rounded-xl border border-white/[0.08] bg-[#0B0918]/75 p-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label htmlFor="blogger-post-layout-select" className="text-xs font-medium text-gray-200">
+                Pre-Designed Post Layout
+              </label>
+              {onOpenTemplatesAndLayouts && (
+                <button
+                  type="button"
+                  onClick={onOpenTemplatesAndLayouts}
+                  style={{ backgroundColor: 'transparent' }}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-purple-300 hover:text-purple-200 underline-offset-2 hover:underline whitespace-nowrap cursor-pointer"
+                >
+                  <LayoutTemplate size={12} />
+                  <span>Browse Templates &amp; Live Preview</span>
+                </button>
+              )}
+            </div>
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+              <select
+                id="blogger-post-layout-select"
+                aria-label="Blogger post layout"
+                value={activeDraft.bloggerLayout || 'standard'}
+                onChange={(e) => onSelectBloggerLayout?.(e.target.value as BloggerLayoutId)}
+                className="flex-1 rounded-lg border border-white/[0.1] bg-[#0B0918] px-3 py-1.5 text-xs text-white focus:border-purple-500/60 focus:outline-none"
+              >
+                {BLOGGER_LAYOUT_PRESETS.map((preset) => (
+                  <option key={preset.id} value={preset.id} className="bg-[#130F28] text-white">
+                    {preset.name}
+                  </option>
+                ))}
+              </select>
+              <span className="text-[11px] text-gray-400 truncate sm:max-w-[52%]">
+                {getBloggerLayoutPresetById(activeDraft.bloggerLayout).tagline}
+              </span>
+            </div>
+          </div>
+
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
@@ -372,6 +436,102 @@ export function BlogExternalPublishTab({
           </div>
 
           <div className="border-t border-white/[0.08] pt-3 space-y-3">
+            <div
+              aria-label="Blogger publishing readiness"
+              className="grid grid-cols-1 sm:grid-cols-3 gap-2 rounded-xl border border-white/[0.08] bg-[#0B0918]/75 p-2.5"
+            >
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#130F28]/70 px-2.5 py-2">
+                <div className="min-w-0">
+                  <p className="text-[11px] font-medium text-gray-200">1. OAuth App</p>
+                  <p className="text-[10px] text-gray-400 truncate">
+                    {bloggerOAuthConfigured
+                      ? bloggerOAuthUsingCustomCredentials
+                        ? 'Custom app saved'
+                        : 'Server credentials active'
+                      : hasManualToken
+                        ? 'Using manual token'
+                        : 'Client ID & Secret needed'}
+                  </p>
+                </div>
+                {isOAuthAppReady ? (
+                  <Check size={14} className="text-emerald-400 shrink-0" />
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setBloggerOAuthSetupOpen(true)}
+                    style={{ backgroundColor: '#1A1630' }}
+                    className="rounded border border-purple-400/35 px-2 py-0.5 text-[10px] font-semibold text-purple-200 hover:bg-purple-600/20 shrink-0 cursor-pointer"
+                  >
+                    Set up
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#130F28]/70 px-2.5 py-2">
+                <div className="min-w-0">
+                  <p className="text-[11px] font-medium text-gray-200">2. Google Sign-In</p>
+                  <p className="text-[10px] text-gray-400 truncate">
+                    {bloggerOAuthConnected
+                      ? bloggerHasRefreshToken
+                        ? 'Signed in · Auto-refresh'
+                        : 'Signed in'
+                      : hasManualToken
+                        ? 'Access token entered'
+                        : onlyApiKeyEntered
+                          ? 'API key is read-only'
+                          : 'Sign in or paste token'}
+                  </p>
+                </div>
+                {isBloggerAuthReady ? (
+                  <Check size={14} className="text-emerald-400 shrink-0" />
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (bloggerOAuthConfigured) {
+                        onConnectBloggerOAuth();
+                      } else {
+                        setBloggerOAuthSetupOpen(true);
+                      }
+                    }}
+                    style={{ backgroundColor: '#1A1630' }}
+                    className="rounded border border-purple-400/35 px-2 py-0.5 text-[10px] font-semibold text-purple-200 hover:bg-purple-600/20 shrink-0 cursor-pointer"
+                  >
+                    {bloggerOAuthConfigured ? 'Sign in' : 'Configure'}
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#130F28]/70 px-2.5 py-2">
+                <div className="min-w-0">
+                  <p className="text-[11px] font-medium text-gray-200">3. Target Blog</p>
+                  <p className="text-[10px] text-gray-400 truncate">
+                    {isTargetBlogReady ? bloggerBlogName || `ID ${bloggerBlogId.trim()}` : 'Select or find Blog ID'}
+                  </p>
+                </div>
+                {isTargetBlogReady ? (
+                  <Check size={14} className="text-emerald-400 shrink-0" />
+                ) : (
+                  <span className="text-[10px] font-medium text-amber-300 shrink-0">Pending</span>
+                )}
+              </div>
+            </div>
+
+            {bloggerOAuthSessionExpired && !bloggerOAuthConnected && (
+              <div className="rounded-lg border border-amber-500/35 bg-amber-950/25 px-3 py-2 text-[11px] text-amber-200 flex flex-wrap items-center justify-between gap-2">
+                <span>Your previous Google Blogger session expired or was revoked. Reconnect to load your blogs.</span>
+                <button
+                  type="button"
+                  disabled={bloggerOAuthBusy}
+                  onClick={onConnectBloggerOAuth}
+                  style={{ backgroundColor: '#1A1630' }}
+                  className="rounded border border-amber-400/40 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/20 cursor-pointer"
+                >
+                  Reconnect
+                </button>
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-xs font-medium text-gray-200">
                 Direct Blogger API v3 Posting Credentials &amp; Options
@@ -389,11 +549,23 @@ export function BlogExternalPublishTab({
                 </button>
 
                 {bloggerOAuthConnected ? (
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <span className="text-[11px] font-semibold text-emerald-300">
                       Google Blogger Connected
                       {bloggerHasRefreshToken ? ' · Auto-Refresh Active' : ''}
                     </span>
+                    {onRefreshBloggerOAuthStatus && (
+                      <button
+                        type="button"
+                        disabled={bloggerOAuthBusy}
+                        onClick={onRefreshBloggerOAuthStatus}
+                        style={{ backgroundColor: '#1A1630' }}
+                        className="inline-flex items-center gap-1 rounded-md border border-white/[0.12] px-2 py-1 text-[11px] text-gray-200 hover:border-purple-400/45 hover:text-white disabled:opacity-60 cursor-pointer"
+                      >
+                        <RefreshCw size={10} className={bloggerOAuthBusy ? 'animate-spin' : ''} />
+                        <span>Refresh Blogs</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={bloggerOAuthBusy}
@@ -424,24 +596,50 @@ export function BlogExternalPublishTab({
                 aria-label="Google Blogger OAuth App Setup"
                 className="rounded-xl border border-purple-400/30 bg-[#0F0C20] p-3.5 space-y-3"
               >
-                <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
                     <p className="text-xs font-semibold text-purple-100">Google Cloud OAuth App Setup</p>
                     <p className="text-[11px] text-gray-400 mt-0.5">
-                      Enter your Google Cloud Web Application OAuth Client ID &amp; Secret once (kept server-side in a
-                      secure session cookie; never saved in browser storage).
+                      Save your Google Cloud Web Application Client ID &amp; Secret once (stored server-side in a secure
+                      HttpOnly session; never saved in browser storage).
                     </p>
                   </div>
-                  <a
-                    href="https://console.cloud.google.com/apis/credentials"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 text-[11px] font-medium text-purple-300 hover:text-purple-200 underline-offset-2 hover:underline whitespace-nowrap shrink-0"
-                  >
-                    <span>Google Cloud Credentials</span>
-                    <ExternalLink size={11} />
-                  </a>
+                  <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                    <a
+                      href="https://console.cloud.google.com/apis/library/blogger.googleapis.com"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-purple-300 hover:text-purple-200 underline-offset-2 hover:underline whitespace-nowrap"
+                    >
+                      <span>Enable Blogger API</span>
+                      <ExternalLink size={10} />
+                    </a>
+                    <a
+                      href="https://console.cloud.google.com/apis/credentials/consent"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-purple-300 hover:text-purple-200 underline-offset-2 hover:underline whitespace-nowrap"
+                    >
+                      <span>Consent Screen</span>
+                      <ExternalLink size={10} />
+                    </a>
+                    <a
+                      href="https://console.cloud.google.com/apis/credentials"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-purple-300 hover:text-purple-200 underline-offset-2 hover:underline whitespace-nowrap"
+                    >
+                      <span>Credentials</span>
+                      <ExternalLink size={10} />
+                    </a>
+                  </div>
                 </div>
+
+                <ol className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] text-gray-300 bg-[#0B0918]/70 rounded-lg border border-white/[0.06] p-2.5">
+                  <li>1. Enable Blogger API v3 and add yourself under Test Users if in Testing mode.</li>
+                  <li>2. Create a Web application OAuth Client and add the Authorized Redirect URI below.</li>
+                  <li>3. Paste Client ID &amp; Secret below, then click Save &amp; Connect Google Blogger.</li>
+                </ol>
 
                 <div>
                   <label
@@ -487,6 +685,11 @@ export function BlogExternalPublishTab({
                       placeholder="123456-xxx.apps.googleusercontent.com"
                       className="w-full rounded-lg border border-white/[0.1] bg-[#0B0918] px-2.5 py-1.5 text-xs text-white placeholder-gray-500 focus:border-purple-500/60 focus:outline-none font-mono"
                     />
+                    {showClientIdFormatHint && (
+                      <p className="mt-1 text-[10px] text-amber-300">
+                        Google Web Client IDs usually end with .apps.googleusercontent.com.
+                      </p>
+                    )}
                   </div>
                   <div>
                     <label
@@ -511,12 +714,27 @@ export function BlogExternalPublishTab({
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      disabled={bloggerOAuthConfigBusy}
-                      onClick={onSaveBloggerOAuthConfig}
-                      style={{ backgroundColor: '#6D28D9' }}
+                      disabled={bloggerOAuthConfigBusy || bloggerOAuthBusy}
+                      onClick={onSaveAndConnectBloggerOAuth || onSaveBloggerOAuthConfig}
+                      style={{ background: 'linear-gradient(90deg, #6D28D9 0%, #7C3AED 100%)' }}
                       className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[11px] font-semibold text-white hover:opacity-95 disabled:opacity-60 cursor-pointer"
                     >
-                      {bloggerOAuthConfigBusy ? <Loader2 size={11} className="animate-spin" /> : <KeyRound size={11} />}
+                      {bloggerOAuthConfigBusy || bloggerOAuthBusy ? (
+                        <Loader2 size={11} className="animate-spin" />
+                      ) : (
+                        <Link2 size={11} />
+                      )}
+                      <span>{bloggerOAuthConfigBusy ? 'Saving...' : 'Save & Connect Google Blogger'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={bloggerOAuthConfigBusy || bloggerOAuthBusy}
+                      onClick={onSaveBloggerOAuthConfig}
+                      style={{ backgroundColor: '#1A1630' }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-purple-400/35 px-3 py-1.5 text-[11px] font-semibold text-purple-100 hover:bg-purple-600/20 disabled:opacity-60 cursor-pointer"
+                    >
+                      <KeyRound size={11} />
                       <span>{bloggerOAuthConfigBusy ? 'Saving...' : 'Save OAuth Credentials'}</span>
                     </button>
 
@@ -568,6 +786,21 @@ export function BlogExternalPublishTab({
                     </option>
                   ))}
                 </select>
+              </div>
+            )}
+
+            {bloggerOAuthConnected && bloggerOAuthBlogs.length === 0 && (
+              <div className="rounded-lg border border-white/[0.08] bg-[#0B0918] px-3 py-2 text-[11px] text-gray-300">
+                Signed in to Google, but no Blogger sites were returned for this account yet. Create a blog at{' '}
+                <a
+                  href="https://www.blogger.com"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-purple-300 hover:text-purple-200 underline"
+                >
+                  blogger.com
+                </a>{' '}
+                and click Refresh Blogs, or enter your Blog ID manually below.
               </div>
             )}
 
@@ -642,6 +875,7 @@ export function BlogExternalPublishTab({
                   </a>
                 </div>
                 <input
+                  ref={bloggerTokenInputRef}
                   id="blogger-token"
                   type="password"
                   autoComplete="off"
@@ -713,6 +947,13 @@ export function BlogExternalPublishTab({
                 )}
             </div>
 
+            {bloggerIncludeCover && isUploadedCover && (
+              <p className="text-[11px] text-amber-300">
+                Uploaded local cover images cannot be hotlinked on Blogger — switch to an https:// Cover URL in the left
+                rail or uncheck Include Cover Image.
+              </p>
+            )}
+
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               <div className="flex flex-wrap items-center gap-2">
                 <select
@@ -768,12 +1009,42 @@ export function BlogExternalPublishTab({
             </div>
 
             {bloggerError && (
-              <p
+              <div
                 role="alert"
-                className="rounded-lg border border-rose-500/35 bg-rose-950/30 p-2.5 text-xs text-rose-200"
+                className="rounded-lg border border-rose-500/35 bg-rose-950/30 p-3 text-xs text-rose-200 space-y-2"
               >
-                {bloggerError}
-              </p>
+                <p>{bloggerError}</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  {!bloggerOAuthSetupOpen && !bloggerOAuthConnected && (
+                    <button
+                      type="button"
+                      onClick={() => setBloggerOAuthSetupOpen(true)}
+                      style={{ backgroundColor: '#1A1630' }}
+                      className="rounded border border-purple-400/40 px-2.5 py-1 text-[11px] font-medium text-purple-200 hover:bg-purple-600/20 cursor-pointer"
+                    >
+                      Open OAuth App Setup
+                    </button>
+                  )}
+                  {!bloggerOAuthConnected && !hasManualToken && (
+                    <button
+                      type="button"
+                      onClick={() => bloggerTokenInputRef.current?.focus()}
+                      style={{ backgroundColor: '#1A1630' }}
+                      className="rounded border border-white/[0.15] px-2.5 py-1 text-[11px] font-medium text-gray-200 hover:border-purple-400/45 cursor-pointer"
+                    >
+                      Paste 1-Hour Access Token
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onDownloadBloggerXml}
+                    style={{ backgroundColor: '#1A1630' }}
+                    className="rounded border border-white/[0.15] px-2.5 py-1 text-[11px] font-medium text-gray-200 hover:border-purple-400/45 cursor-pointer"
+                  >
+                    Export .xml Instead
+                  </button>
+                </div>
+              </div>
             )}
 
             {bloggerPublishedUrl && (

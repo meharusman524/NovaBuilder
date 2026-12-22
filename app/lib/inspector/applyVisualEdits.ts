@@ -127,12 +127,20 @@ function scoreCandidate(openTag: string, innerContent: string, elementInfo: Elem
 
     if (classMatches > 0) {
       score += classMatches * 10;
-    } else if (!elementInfo.id && classes.length > 0) {
+
+      if (classMatches === classes.length) {
+        score += 10;
+      }
+    } else if (!elementInfo.id) {
       score -= 2;
     }
   }
 
-  const normalizedInner = innerContent.replace(/\s+/g, ' ').trim();
+  const normalizedInner = innerContent
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
   const normalizedTargetText = elementInfo.textContent.replace(/\s+/g, ' ').trim();
 
   if (normalizedTargetText && normalizedInner === normalizedTargetText) {

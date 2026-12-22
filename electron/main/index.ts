@@ -8,6 +8,7 @@ import { createWindow } from './ui/window';
 import { setupAutoUpdater } from './utils/auto-update';
 import { isDev, DEFAULT_PORT } from './utils/constants';
 import { initCookies } from './utils/cookie';
+import { setupDesktopRuntime } from './utils/desktopRuntime';
 import { registerHttpProtocol } from './utils/http-protocol';
 import { setupImageEngine } from './utils/imageEngine';
 import { reloadOnChange } from './utils/reload';
@@ -151,6 +152,7 @@ declare global {
 })()
   .then(({ win, trustedOrigin }) => {
     let count = 0;
+
     const pingTimer = setInterval(() => {
       if (win.isDestroyed() || win.webContents.isDestroyed()) {
         clearInterval(pingTimer);
@@ -179,6 +181,8 @@ declare global {
   })
   .then(({ win, trustedOrigin }) => {
     setupImageEngine(win, trustedOrigin);
+    setupDesktopRuntime(win, trustedOrigin);
+
     return setupMenu(win);
   });
 

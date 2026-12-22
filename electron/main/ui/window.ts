@@ -29,6 +29,7 @@ export function createWindow(rendererURL: string) {
 
   // preload path
   const preloadPath = path.join(isDev ? process.cwd() : app.getAppPath(), 'build', 'electron', 'preload', 'index.cjs');
+
   const iconPath = path.join(
     isDev ? process.cwd() : app.getAppPath(),
     'assets',
@@ -36,16 +37,23 @@ export function createWindow(rendererURL: string) {
     process.platform === 'win32' ? 'icon.ico' : 'icon.png',
   );
 
+  const isMac = process.platform === 'darwin';
+
   const win = new BrowserWindow({
     title: 'NovaBuilder',
     icon: iconPath,
+    backgroundColor: '#0b0918',
     ...{
       width: 1200,
       height: 800,
       ...bounds,
     },
-    vibrancy: 'under-window',
-    visualEffectState: 'active',
+    ...(isMac
+      ? {
+          vibrancy: 'under-window' as const,
+          visualEffectState: 'active' as const,
+        }
+      : {}),
     webPreferences: {
       preload: preloadPath,
       contextIsolation: true,

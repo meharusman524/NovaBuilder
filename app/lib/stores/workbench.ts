@@ -16,8 +16,22 @@ import {
   type WorkspaceCheckpoint,
 } from '~/lib/persistence/checkpoints';
 import { ActionRunner } from '~/lib/runtime/action-runner';
+import {
+  buildSafeNpmInstallCommand,
+  diffPackageJsonDependencies,
+  extractMissingPackageFromAlert,
+  findMissingImportedPackages,
+  findPackageJsonContent,
+} from '~/lib/runtime/dependency-auto-installer';
 import type { ActionCallbackData, ArtifactCallbackData } from '~/lib/runtime/message-parser';
+import {
+  buildAutoHealPrompt,
+  getActionAlertSignature,
+  normalizePreviewErrorPayload,
+  type PreviewErrorPayload,
+} from '~/lib/runtime/preview-error-detector';
 import { webcontainer, webcontainerContext } from '~/lib/webcontainer';
+import { markWorkspaceUsed } from '~/lib/webcontainer/workspace-usage';
 import type { ActionAlert, BoltAction, DeployAlert, SupabaseAlert } from '~/types/actions';
 import type { ITerminal } from '~/types/terminal';
 import { extractRelativePath } from '~/utils/diff';
@@ -49,6 +63,30 @@ export interface AutoHealState {
   lastCheckpointId?: string;
 }
 
+export interface AiFixRequest {
+  id: string;
+  prompt: string;
+  alert: ActionAlert;
+}
+
+export interface AiEditCheckpointSummary {
+  id: string;
+  messageId: string;
+  label: string;
+  createdAt: number;
+  filePaths: string[];
+}
+
+export interface AutoInstallStatus {
+  isInstalling: boolean;
+  lastCommand?: string;
+  reason?: string;
+  error?: string;
+}
+
+const AUTO_INSTALL_AND_HEAL_STORAGE_KEY = 'novabuilder.autoInstallAndHeal';
+const INITIAL_ARTIFACT_IDS = new Set(['restored-project-setup', 'imported-files', 'project-setup']);
+
 const DEFAULT_AUTO_HEAL_STATE: AutoHealState = {
   isHealing: false,
   attempts: 0,
@@ -57,8 +95,27 @@ const DEFAULT_AUTO_HEAL_STATE: AutoHealState = {
   lastCheckpointId: undefined,
 };
 
+function readInitialAutoInstallAndHealSetting(): boolean {
+  if (typeof window === 'undefined') {
+    return true;
+  }
+
+  try {
+    return window.localStorage.getItem(AUTO_INSTALL_AND_HEAL_STORAGE_KEY) !== 'false';
+  } catch {
+    return true;
+  }
+}
+
 export class WorkbenchStore {
-  #previewsStore = new PreviewsStore(webcontainer);
+  #previewsStore = new PreviewsStore(webcontainer, {
+    onPreviewError: (payload) => {
+      this.reportPreviewError(payload);
+    },
+    onPreviewErrorCleared: () => {
+      this.clearResolvedPreviewAlert();
+    },
+  });
   #filesStore = new FilesStore(webcontainer);
   #editorStore = new EditorStore(this.#filesStore);
   #terminalStore = new TerminalStore(webcontainer);
@@ -90,8 +147,23 @@ export class WorkbenchStore {
   isRestoringCheckpoint: WritableAtom<boolean> = import.meta.hot?.data.isRestoringCheckpoint ?? atom<boolean>(false);
   autoHealState: WritableAtom<AutoHealState> =
     import.meta.hot?.data.autoHealState ?? atom<AutoHealState>({ ...DEFAULT_AUTO_HEAL_STATE });
+  pendingAiFixRequest: WritableAtom<AiFixRequest | undefined> =
+    import.meta.hot?.data.pendingAiFixRequest ?? atom<AiFixRequest | undefined>(undefined);
+  pendingVisualEditRequest: WritableAtom<{ id: string; prompt: string; element: unknown } | undefined> =
+    import.meta.hot?.data.pendingVisualEditRequest ??
+    atom<{ id: string; prompt: string; element: unknown } | undefined>(undefined);
+  lastAiEditCheckpoint: WritableAtom<AiEditCheckpointSummary | undefined> =
+    import.meta.hot?.data.lastAiEditCheckpoint ?? atom<AiEditCheckpointSummary | undefined>(undefined);
+  autoInstallAndHealEnabled: WritableAtom<boolean> =
+    import.meta.hot?.data.autoInstallAndHealEnabled ?? atom<boolean>(readInitialAutoInstallAndHealSetting());
+  autoInstallStatus: WritableAtom<AutoInstallStatus> =
+    import.meta.hot?.data.autoInstallStatus ?? atom<AutoInstallStatus>({ isInstalling: false });
   modifiedFiles = new Set<string>();
   artifactIdList: string[] = [];
+  #aiTurnCheckpoints = new Map<string, string>();
+  #aiTurnCheckpointPromises = new Map<string, Promise<string | undefined>>();
+  #lastReportedSignature: string | undefined;
+  #lastReportedAt = 0;
   #globalExecutionQueue = Promise.resolve();
   #fileActionQueue = Promise.resolve();
   #actionGeneration = 0;
@@ -100,6 +172,11 @@ export class WorkbenchStore {
     string,
     { data: ActionCallbackData; generation: number; timer: ReturnType<typeof setTimeout> }
   >();
+  #artifactsWithShellInstall = new Set<string>();
+  #attemptedAutoInstallPackages = new Set<string>();
+  #lastKnownPackageJson: string | undefined;
+  #dependencyCheckTimer: ReturnType<typeof setTimeout> | undefined;
+  #autoHealTimer: ReturnType<typeof setTimeout> | undefined;
   constructor() {
     if (import.meta.hot) {
       import.meta.hot.data.artifacts = this.artifacts;
@@ -114,6 +191,11 @@ export class WorkbenchStore {
       import.meta.hot.data.checkpoints = this.checkpoints;
       import.meta.hot.data.isRestoringCheckpoint = this.isRestoringCheckpoint;
       import.meta.hot.data.autoHealState = this.autoHealState;
+      import.meta.hot.data.pendingAiFixRequest = this.pendingAiFixRequest;
+      import.meta.hot.data.pendingVisualEditRequest = this.pendingVisualEditRequest;
+      import.meta.hot.data.lastAiEditCheckpoint = this.lastAiEditCheckpoint;
+      import.meta.hot.data.autoInstallAndHealEnabled = this.autoInstallAndHealEnabled;
+      import.meta.hot.data.autoInstallStatus = this.autoInstallStatus;
 
       // Ensure binary files are properly preserved across hot reloads
       const filesMap = this.files.get();
@@ -230,6 +312,80 @@ export class WorkbenchStore {
     return this.actionAlert;
   }
   clearAlert() {
+    if (this.#autoHealTimer) {
+      clearTimeout(this.#autoHealTimer);
+      this.#autoHealTimer = undefined;
+    }
+
+    this.#lastReportedSignature = undefined;
+    this.actionAlert.set(undefined);
+  }
+
+  setAutoInstallAndHealEnabled(enabled: boolean) {
+    this.autoInstallAndHealEnabled.set(enabled);
+
+    if (!enabled && this.#autoHealTimer) {
+      clearTimeout(this.#autoHealTimer);
+      this.#autoHealTimer = undefined;
+    }
+
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(AUTO_INSTALL_AND_HEAL_STORAGE_KEY, enabled ? 'true' : 'false');
+      } catch {
+        // Ignore storage write restrictions.
+      }
+    }
+  }
+
+  get lastPreviewErrorTimestamp() {
+    return this.#lastReportedAt;
+  }
+
+  reportPreviewError(payload: PreviewErrorPayload): ActionAlert | null {
+    const normalized = normalizePreviewErrorPayload(payload);
+
+    if (!normalized) {
+      return null;
+    }
+
+    const now = Date.now();
+    const existing = this.actionAlert.get();
+
+    if (existing && this.#lastReportedSignature === normalized.signature && now - this.#lastReportedAt < 2000) {
+      return existing;
+    }
+
+    this.#lastReportedSignature = normalized.signature;
+    this.#lastReportedAt = now;
+
+    const alert: ActionAlert = {
+      type: normalized.type,
+      title: normalized.title,
+      description: normalized.description,
+      content: normalized.content,
+      source: normalized.source,
+    };
+
+    this.actionAlert.set(alert);
+    this.scheduleAutoHeal(alert);
+
+    return alert;
+  }
+
+  clearResolvedPreviewAlert() {
+    const current = this.actionAlert.get();
+
+    if (!current || current.source !== 'preview' || this.autoHealState.get().isHealing) {
+      return;
+    }
+
+    if (this.#autoHealTimer) {
+      clearTimeout(this.#autoHealTimer);
+      this.#autoHealTimer = undefined;
+    }
+
+    this.#lastReportedSignature = undefined;
     this.actionAlert.set(undefined);
   }
 
@@ -331,19 +487,112 @@ export class WorkbenchStore {
 
       this.unsavedFiles.set(new Set<string>());
 
+      if (this.lastAiEditCheckpoint.get()?.id === checkpointId) {
+        this.lastAiEditCheckpoint.set(undefined);
+      }
+
+      for (const [messageId, mappedId] of this.#aiTurnCheckpoints.entries()) {
+        if (mappedId === checkpointId) {
+          this.#aiTurnCheckpoints.delete(messageId);
+        }
+      }
+
       return { restoredCount, removedCount };
     } finally {
       this.isRestoringCheckpoint.set(false);
     }
   }
 
+  #recordAiCheckpointFile(checkpointId: string, touchedFilePath?: string) {
+    if (!touchedFilePath) {
+      return;
+    }
+
+    const current = this.lastAiEditCheckpoint.get();
+
+    if (!current || current.id !== checkpointId) {
+      return;
+    }
+
+    const relative = extractRelativePath(touchedFilePath);
+
+    if (!relative || current.filePaths.includes(relative)) {
+      return;
+    }
+
+    this.lastAiEditCheckpoint.set({
+      ...current,
+      filePaths: [...current.filePaths, relative],
+    });
+  }
+
+  async ensureAiTurnCheckpoint(
+    messageId: string,
+    touchedFilePath?: string,
+    label = 'Before AI edits',
+  ): Promise<string | undefined> {
+    if (!messageId || this.isRestoringCheckpoint.get() || this.#reloadedMessages.has(messageId)) {
+      return undefined;
+    }
+
+    const existingId = this.#aiTurnCheckpoints.get(messageId);
+
+    if (existingId) {
+      this.#recordAiCheckpointFile(existingId, touchedFilePath);
+      return existingId;
+    }
+
+    const inFlight = this.#aiTurnCheckpointPromises.get(messageId);
+
+    if (inFlight) {
+      const resolvedId = await inFlight;
+
+      if (resolvedId) {
+        this.#recordAiCheckpointFile(resolvedId, touchedFilePath);
+      }
+
+      return resolvedId;
+    }
+
+    const creationPromise = (async (): Promise<string | undefined> => {
+      try {
+        const checkpoint = await this.createCheckpoint(label, 'ai-artifact');
+        this.#aiTurnCheckpoints.set(messageId, checkpoint.id);
+
+        const relative = touchedFilePath ? extractRelativePath(touchedFilePath) : undefined;
+        this.lastAiEditCheckpoint.set({
+          id: checkpoint.id,
+          messageId,
+          label: checkpoint.label,
+          createdAt: checkpoint.createdAt,
+          filePaths: relative ? [relative] : [],
+        });
+
+        return checkpoint.id;
+      } catch (error) {
+        logger.warn('Failed to create automatic pre-AI checkpoint', error);
+        return undefined;
+      } finally {
+        this.#aiTurnCheckpointPromises.delete(messageId);
+      }
+    })();
+
+    this.#aiTurnCheckpointPromises.set(messageId, creationPromise);
+
+    return await creationPromise;
+  }
+
   async removeCheckpoint(checkpointId: string): Promise<void> {
     await deleteWorkspaceCheckpoint(checkpointId);
     this.checkpoints.set(this.checkpoints.get().filter((cp) => cp.id !== checkpointId));
+
+    if (this.lastAiEditCheckpoint.get()?.id === checkpointId) {
+      this.lastAiEditCheckpoint.set(undefined);
+    }
   }
 
   async prepareAutoHeal(alert: ActionAlert): Promise<{ allowed: boolean; prompt?: string; reason?: string }> {
-    const signature = `${alert.source ?? 'terminal'}:${alert.title}:${alert.description}:${alert.content.slice(0, 240)}`;
+    const signature = getActionAlertSignature(alert);
     const current = this.autoHealState.get();
     const sameSignature = current.lastErrorSignature === signature;
     const priorAttempts = sameSignature ? current.attempts : 0;
@@ -378,9 +627,7 @@ export class WorkbenchStore {
         lastCheckpointId: checkpointId,
       });
 
-      const isPreview = alert.source === 'preview';
-      const fence = isPreview ? 'js' : 'sh';
-      const prompt = `*Fix this ${isPreview ? 'preview' : 'terminal'} error*\nTitle: ${alert.title}\nError: ${alert.description}\n\`\`\`${fence}\n${alert.content}\n\`\`\`\n`;
+      const prompt = buildAutoHealPrompt(alert, this.files.get());
 
       return { allowed: true, prompt };
     } catch (error) {
@@ -390,6 +637,310 @@ export class WorkbenchStore {
       });
       throw error;
     }
+  }
+
+  async requestAiErrorFix(alert?: ActionAlert): Promise<{ started: boolean; reason?: string }> {
+    const targetAlert = alert ?? this.actionAlert.get();
+
+    if (!targetAlert) {
+      return { started: false, reason: 'No active error detected to fix.' };
+    }
+
+    if (this.#autoHealTimer) {
+      clearTimeout(this.#autoHealTimer);
+      this.#autoHealTimer = undefined;
+    }
+
+    if (this.autoHealState.get().isHealing) {
+      return { started: false, reason: 'Auto-Heal is already preparing a fix.' };
+    }
+
+    const result = await this.prepareAutoHeal(targetAlert);
+
+    if (!result.allowed || !result.prompt) {
+      return { started: false, reason: result.reason };
+    }
+
+    this.pendingAiFixRequest.set({
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      prompt: result.prompt,
+      alert: targetAlert,
+    });
+
+    return { started: true };
+  }
+
+  requestVisualEditWithAi(element: {
+    tagName: string;
+    id?: string;
+    className?: string;
+    textContent?: string;
+    visualEdits?: Array<{ property: string; value: string }>;
+  }) {
+    const edits = element.visualEdits ?? [];
+
+    const selector = [
+      element.tagName.toLowerCase(),
+      element.id ? `#${element.id}` : '',
+      element.className ? `.${element.className.split(/\s+/).filter(Boolean).slice(0, 2).join('.')}` : '',
+    ].join('');
+
+    const editSummary = edits.map(({ property, value }) => `${property} = ${JSON.stringify(value)}`).join(', ');
+
+    const prompt = editSummary
+      ? `Update the selected \`${selector}\` element in the project source code to match these visual edits cleanly (using existing styling/Tailwind conventions where appropriate): ${editSummary}.`
+      : `Update the selected \`${selector}\` element in the project source code.`;
+
+    this.pendingVisualEditRequest.set({
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      prompt,
+      element,
+    });
+  }
+
+  scheduleAutoHeal(alert: ActionAlert, delayMs = 800) {
+    if (!this.autoInstallAndHealEnabled.get()) {
+      return;
+    }
+
+    if (this.#autoHealTimer) {
+      clearTimeout(this.#autoHealTimer);
+      this.#autoHealTimer = undefined;
+    }
+
+    const generation = this.#actionGeneration;
+    const targetSignature = getActionAlertSignature(alert);
+    const missingPkg = extractMissingPackageFromAlert(alert);
+
+    if (missingPkg && !this.#attemptedAutoInstallPackages.has(missingPkg)) {
+      this.#attemptedAutoInstallPackages.add(missingPkg);
+
+      this.addToExecutionQueue(async () => {
+        if (generation !== this.#actionGeneration || !this.autoInstallAndHealEnabled.get()) {
+          return;
+        }
+
+        const installed = await this.#runAutoNpmInstall([missingPkg], `Installing missing package "${missingPkg}"`);
+
+        if (generation !== this.#actionGeneration) {
+          return;
+        }
+
+        if (installed.ok) {
+          this.clearAlert();
+          this.#previewsStore.refreshAllPreviews();
+
+          return;
+        }
+
+        const updatedAlert: ActionAlert = {
+          type: 'error',
+          title: `Failed to Install ${missingPkg}`,
+          description: `Automatic installation of "${missingPkg}" failed.`,
+          content: installed.output || installed.error || `npm install ${missingPkg} exited with an error`,
+          source: 'terminal',
+        };
+        this.actionAlert.set(updatedAlert);
+        this.scheduleAutoHeal(updatedAlert, 300);
+      });
+
+      return;
+    }
+
+    this.#autoHealTimer = setTimeout(() => {
+      this.#autoHealTimer = undefined;
+
+      if (generation !== this.#actionGeneration || !this.autoInstallAndHealEnabled.get()) {
+        return;
+      }
+
+      const activeAlert = this.actionAlert.get();
+
+      if (!activeAlert || getActionAlertSignature(activeAlert) !== targetSignature) {
+        return;
+      }
+
+      if (this.autoHealState.get().isHealing || this.pendingAiFixRequest.get()) {
+        return;
+      }
+
+      void this.requestAiErrorFix(activeAlert).catch((error) => {
+        logger.warn('Automatic AI error healing failed to start', error);
+      });
+    }, delayMs);
+  }
+
+  async #runAutoNpmInstall(
+    packages: string[] | undefined,
+    reason: string,
+  ): Promise<{ ok: boolean; output?: string; error?: string }> {
+    let wc: Awaited<typeof webcontainer>;
+
+    try {
+      wc = await webcontainer;
+    } catch {
+      return { ok: false, error: 'WebContainer unavailable' };
+    }
+
+    if (!wc || typeof wc.spawn !== 'function') {
+      return { ok: false, error: 'WebContainer shell spawn unavailable' };
+    }
+
+    const command = buildSafeNpmInstallCommand(packages);
+    const args = command.split(/\s+/).slice(1);
+
+    this.autoInstallStatus.set({
+      isInstalling: true,
+      lastCommand: command,
+      reason,
+    });
+
+    try {
+      markWorkspaceUsed(wc);
+      this.writeToBoltTerminal?.(`\r\n\x1b[36m[NovaBuilder Auto-Install]\x1b[0m ${command}\r\n`);
+
+      const proc = await wc.spawn('npm', args);
+
+      let output = '';
+
+      const pipePromise = proc.output
+        .pipeTo(
+          new WritableStream({
+            write: (chunk) => {
+              output += chunk;
+
+              if (output.length > 16000) {
+                output = output.slice(-12000);
+              }
+
+              this.writeToBoltTerminal?.(chunk);
+            },
+          }),
+        )
+        .catch(() => undefined);
+
+      const exitCode = await proc.exit;
+      await pipePromise;
+
+      if (exitCode !== 0) {
+        this.autoInstallStatus.set({
+          isInstalling: false,
+          lastCommand: command,
+          reason,
+          error: `npm exited with code ${exitCode}`,
+        });
+
+        return { ok: false, output, error: `npm exited with code ${exitCode}` };
+      }
+
+      this.autoInstallStatus.set({
+        isInstalling: false,
+        lastCommand: command,
+        reason,
+      });
+
+      return { ok: true, output };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'npm install failed';
+      this.autoInstallStatus.set({
+        isInstalling: false,
+        lastCommand: command,
+        reason,
+        error: message,
+      });
+
+      return { ok: false, error: message };
+    }
+  }
+
+  async ensureProjectDependenciesInstalled(options?: { artifactId?: string; reason?: string }): Promise<boolean> {
+    if (!this.autoInstallAndHealEnabled.get()) {
+      return false;
+    }
+
+    const generation = this.#actionGeneration;
+    const filesMap = this.files.get();
+    const currentPackageJson = findPackageJsonContent(filesMap);
+    const pkgDiff = diffPackageJsonDependencies(this.#lastKnownPackageJson, currentPackageJson);
+
+    if (currentPackageJson) {
+      this.#lastKnownPackageJson = currentPackageJson;
+    }
+
+    const hasExplicitShellInstall = options?.artifactId
+      ? this.#artifactsWithShellInstall.has(options.artifactId)
+      : false;
+
+    const missingPackages = findMissingImportedPackages(filesMap).filter(
+      (pkg) => !this.#attemptedAutoInstallPackages.has(pkg),
+    );
+
+    if ((!pkgDiff.changed || hasExplicitShellInstall) && missingPackages.length === 0) {
+      return false;
+    }
+
+    if (missingPackages.length > 0) {
+      missingPackages.forEach((pkg) => this.#attemptedAutoInstallPackages.add(pkg));
+    }
+
+    const packagesToInstall = missingPackages.length > 0 ? missingPackages : undefined;
+
+    const reason =
+      options?.reason ||
+      (packagesToInstall
+        ? `Auto-installing imported packages: ${packagesToInstall.join(', ')}`
+        : `Syncing updated package.json dependencies (${[...pkgDiff.added, ...pkgDiff.updated].join(', ')})`);
+
+    let didInstall = false;
+
+    await this.addToExecutionQueue(async () => {
+      if (generation !== this.#actionGeneration || !this.autoInstallAndHealEnabled.get()) {
+        return;
+      }
+
+      const result = await this.#runAutoNpmInstall(packagesToInstall, reason);
+
+      if (generation !== this.#actionGeneration) {
+        return;
+      }
+
+      if (result.ok) {
+        didInstall = true;
+        this.#previewsStore.refreshAllPreviews();
+      } else if (result.output || result.error) {
+        const alert: ActionAlert = {
+          type: 'error',
+          title: 'Dependency Auto-Install Failed',
+          description: reason,
+          content: result.output || result.error || 'npm install failed',
+          source: 'terminal',
+        };
+        this.actionAlert.set(alert);
+        this.scheduleAutoHeal(alert, 400);
+      }
+    });
+
+    return didInstall;
+  }
+
+  #schedulePostArtifactDependencyCheck(artifactId: string, generation: number) {
+    if (!this.autoInstallAndHealEnabled.get()) {
+      return;
+    }
+
+    if (this.#dependencyCheckTimer) {
+      clearTimeout(this.#dependencyCheckTimer);
+    }
+
+    this.#dependencyCheckTimer = setTimeout(() => {
+      this.#dependencyCheckTimer = undefined;
+
+      if (generation !== this.#actionGeneration || !this.autoInstallAndHealEnabled.get()) {
+        return;
+      }
+
+      void this.ensureProjectDependenciesInstalled({ artifactId });
+    }, 550);
   }
 
   /**
@@ -410,6 +961,16 @@ export class WorkbenchStore {
      */
     this.#actionGeneration++;
     this.projectGeneration.set(this.projectGeneration.get() + 1);
+
+    if (this.#autoHealTimer) {
+      clearTimeout(this.#autoHealTimer);
+      this.#autoHealTimer = undefined;
+    }
+
+    if (this.#dependencyCheckTimer) {
+      clearTimeout(this.#dependencyCheckTimer);
+      this.#dependencyCheckTimer = undefined;
+    }
 
     for (const pending of this.#pendingStreamActions.values()) {
       clearTimeout(pending.timer);
@@ -452,7 +1013,16 @@ export class WorkbenchStore {
     this.checkpoints.set([]);
     this.isRestoringCheckpoint.set(false);
     this.resetAutoHeal();
+    this.pendingAiFixRequest.set(undefined);
+    this.pendingVisualEditRequest.set(undefined);
+    this.lastAiEditCheckpoint.set(undefined);
+    this.autoInstallStatus.set({ isInstalling: false });
+    this.#aiTurnCheckpoints.clear();
+    this.#aiTurnCheckpointPromises.clear();
     this.#reloadedMessages.clear();
+    this.#artifactsWithShellInstall.clear();
+    this.#attemptedAutoInstallPackages.clear();
+    this.#lastKnownPackageJson = undefined;
 
     // A fresh container cannot have any outgoing project files to clear.
     await this.#filesStore.reset({ clearContainer: webcontainerContext.loaded, skipUnusedWorkspace: true });
@@ -607,6 +1177,34 @@ export class WorkbenchStore {
     this.unsavedFiles.set(newUnsavedFiles);
 
     return true;
+  }
+
+  /** Creates a pre-apply checkpoint before writing a code block snippet directly to disk. */
+  async applyCodeBlockWithCheckpoint(
+    filePath: string,
+    content: string,
+  ): Promise<{ checkpointId?: string; relativePath: string }> {
+    const relativePath = extractRelativePath(filePath);
+
+    let checkpointId: string | undefined;
+
+    try {
+      const checkpoint = await this.createCheckpoint(`Before applying ${relativePath}`, 'ai-artifact');
+      checkpointId = checkpoint.id;
+      this.lastAiEditCheckpoint.set({
+        id: checkpoint.id,
+        messageId: `codeblock-${Date.now()}`,
+        label: checkpoint.label,
+        createdAt: checkpoint.createdAt,
+        filePaths: [relativePath],
+      });
+    } catch (error) {
+      logger.warn('Failed to create pre-apply checkpoint', error);
+    }
+
+    await this.saveFileContent(filePath, content);
+
+    return { checkpointId, relativePath };
   }
 
   async saveCurrentDocument() {
@@ -848,7 +1446,12 @@ export class WorkbenchStore {
       }
     }
 
-    this.actionAlert.set(undefined);
+    if (this.#dependencyCheckTimer) {
+      clearTimeout(this.#dependencyCheckTimer);
+      this.#dependencyCheckTimer = undefined;
+    }
+
+    this.clearAlert();
   }
 
   setReloadedMessages(messages: string[]) {
@@ -880,6 +1483,7 @@ export class WorkbenchStore {
           }
 
           this.actionAlert.set(alert);
+          this.scheduleAutoHeal(alert);
         },
         (alert) => {
           if (this.#reloadedMessages.has(messageId)) {
@@ -1019,6 +1623,14 @@ export class WorkbenchStore {
         throw new Error(`Cannot update file outside the project directory: ${data.action.filePath}`);
       }
 
+      if (!INITIAL_ARTIFACT_IDS.has(artifactId) && data.messageId) {
+        await this.ensureAiTurnCheckpoint(data.messageId, fullPath);
+
+        if (generation !== this.#actionGeneration) {
+          return;
+        }
+      }
+
       /*
        * For scoped locks, we would need to implement diff checking here
        * to determine if the AI is modifying existing code or just adding new code
@@ -1067,11 +1679,35 @@ export class WorkbenchStore {
         }
       }
 
+      if (this.#lastKnownPackageJson === undefined) {
+        const existingPkgJson = findPackageJsonContent(this.files.get());
+
+        if (existingPkgJson !== undefined) {
+          this.#lastKnownPackageJson = existingPkgJson;
+        }
+      }
+
       if (!isStreaming) {
         await artifact.runner.runAction(data);
         this.resetAllFileModifications();
+
+        if (!INITIAL_ARTIFACT_IDS.has(artifactId)) {
+          if (relativePath === 'package.json' || /\.(?:[cm]?[jt]sx?)$/i.test(relativePath)) {
+            this.#schedulePostArtifactDependencyCheck(artifactId, generation);
+          }
+        } else if (relativePath === 'package.json' && typeof data.action.content === 'string') {
+          this.#lastKnownPackageJson = data.action.content;
+        }
       }
     } else {
+      if (
+        data.action.type === 'shell' &&
+        typeof data.action.content === 'string' &&
+        /\b(?:npm|pnpm|yarn|bun)\s+(?:i|install|add)\b/i.test(data.action.content)
+      ) {
+        this.#artifactsWithShellInstall.add(artifactId);
+      }
+
       await artifact.runner.runAction(data);
     }
   }

@@ -11,6 +11,7 @@ import {
   FileCode2,
   HelpCircle,
   Image as ImageIcon,
+  LayoutTemplate,
   ListChecks,
   Loader2,
   Plus,
@@ -29,6 +30,7 @@ import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useStat
 import { useNavigate } from 'react-router';
 import { toast } from 'react-toastify';
 import type { GuidePlatform } from '~/components/blog/PublishGuideSection';
+import { BlogTemplatesAndLayoutsTab } from '~/components/blog/studio/BlogTemplatesAndLayoutsTab';
 import { getApiKeysFromCookies } from '~/components/chat/APIKeyManager';
 import { API_KEYS_UPDATED_EVENT } from '~/lib/api/apiKeys';
 import {
@@ -86,6 +88,11 @@ import {
   type ImageEngineMode,
   type ImageEngineStatus,
 } from '~/lib/blog/blogImageService';
+import {
+  buildDraftPatchFromTemplate,
+  type ApplyTemplateOptions,
+  type BlogPostTemplate,
+} from '~/lib/blog/blogPostTemplates';
 import { analyzeBlogSeo } from '~/lib/blog/blogSeoAnalyzer';
 import {
   insertDraftIntoActiveBlogProject,
@@ -104,6 +111,7 @@ import type {
   BlogRewriteAction,
   BlogSection,
   BlogTone,
+  BloggerLayoutId,
 } from '~/types/blog';
 import { PROVIDER_LIST } from '~/utils/constants';
 
@@ -146,7 +154,7 @@ interface BlogStudioModalProps {
   initialTopic?: string;
 }
 
-type StudioViewTab = 'editor' | 'seo-preview' | 'seo-analyzer' | 'dashboard' | 'external-publish';
+type StudioViewTab = 'editor' | 'templates' | 'seo-preview' | 'seo-analyzer' | 'dashboard' | 'external-publish';
 
 export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModalProps) {
   const navigate = useNavigate();
@@ -215,6 +223,7 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
   const [bloggerOAuthConfigBusy, setBloggerOAuthConfigBusy] = useState(false);
   const [bloggerOAuthConnected, setBloggerOAuthConnected] = useState(false);
   const [bloggerHasRefreshToken, setBloggerHasRefreshToken] = useState(false);
+  const [bloggerOAuthSessionExpired, setBloggerOAuthSessionExpired] = useState(false);
   const [bloggerHasServerApiKey, setBloggerHasServerApiKey] = useState(false);
   const [bloggerOAuthBlogs, setBloggerOAuthBlogs] = useState<Array<{ id: string; name: string; url: string }>>([]);
   const [bloggerOAuthBusy, setBloggerOAuthBusy] = useState(false);
@@ -630,9 +639,13 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
     }
   };
 
-  const fetchBloggerOAuthStatus = async () => {
+  const fetchBloggerOAuthStatus = async (): Promise<{
+    connected: boolean;
+    blogsCount: number;
+    sessionExpired: boolean;
+  } | null> => {
     if (typeof fetch !== 'function') {
-      return;
+      return null;
     }
 
     try {
@@ -642,7 +655,7 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
       });
 
       if (!response.ok) {
-        return;
+        return null;
       }
 
       const data = (await response.json().catch(() => ({}))) as {
@@ -652,8 +665,12 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
         callbackUrl?: string;
         connected?: boolean;
         hasRefreshToken?: boolean;
+        sessionExpired?: boolean;
         blogs?: Array<{ id: string; name: string; url: string }>;
       };
+
+      const isConnected = Boolean(data.connected);
+      const isExpired = Boolean(data.sessionExpired) && !isConnected;
 
       setBloggerOAuthConfigured(Boolean(data.configured));
       setBloggerOAuthUsingCustomCredentials(Boolean(data.usingCustomCredentials));
@@ -663,13 +680,14 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
         setBloggerOAuthCallbackUrl(data.callbackUrl);
       }
 
-      setBloggerOAuthConnected(Boolean(data.connected));
+      setBloggerOAuthConnected(isConnected);
       setBloggerHasRefreshToken(Boolean(data.hasRefreshToken));
+      setBloggerOAuthSessionExpired(isExpired);
 
       const blogs = Array.isArray(data.blogs) ? data.blogs : [];
       setBloggerOAuthBlogs(blogs);
 
-      if (data.connected && blogs.length > 0) {
+      if (isConnected && blogs.length > 0) {
         const saved = loadSavedBloggerSitePrefs();
 
         const preferred =
@@ -686,8 +704,15 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
           });
         }
       }
+
+      return {
+        connected: isConnected,
+        blogsCount: blogs.length,
+        sessionExpired: isExpired,
+      };
     } catch {
       // Ignore background OAuth status fetch failures
+      return null;
     }
   };
 
@@ -794,14 +819,20 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
     }
   };
 
-  const handleSaveBloggerOAuthConfig = async () => {
+  const saveBloggerOAuthConfigInternal = async (): Promise<boolean> => {
     const cleanClientId = bloggerClientIdInput.trim();
     const cleanClientSecret = bloggerClientSecretInput.trim();
 
     if (!cleanClientId || !cleanClientSecret) {
       setBloggerError('Enter both your Google OAuth Client ID and Client Secret before saving.');
 
-      return;
+      return false;
+    }
+
+    if (/\s/.test(cleanClientId) || /\s/.test(cleanClientSecret)) {
+      setBloggerError('Google OAuth Client ID and Client Secret cannot contain spaces.');
+
+      return false;
     }
 
     setBloggerError(null);
@@ -829,12 +860,13 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
       if (!response.ok) {
         setBloggerError(data.error || 'Could not save Google Blogger OAuth credentials.');
 
-        return;
+        return false;
       }
 
       setBloggerOAuthConfigured(Boolean(data.configured));
       setBloggerOAuthUsingCustomCredentials(Boolean(data.usingCustomCredentials));
       setBloggerHasServerApiKey(Boolean(data.hasApiKey));
+      setBloggerOAuthSessionExpired(false);
 
       if (typeof data.callbackUrl === 'string' && data.callbackUrl) {
         setBloggerOAuthCallbackUrl(data.callbackUrl);
@@ -842,11 +874,55 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
 
       setBloggerClientSecretInput('');
       setBloggerOAuthSetupOpen(false);
-      toast.success('Saved Google Blogger OAuth credentials! Click Connect Google Blogger to authorize.');
+
+      return true;
     } catch (error) {
       setBloggerError(error instanceof Error ? error.message : 'Failed to save Google Blogger OAuth credentials.');
+
+      return false;
     } finally {
       setBloggerOAuthConfigBusy(false);
+    }
+  };
+
+  const handleSaveBloggerOAuthConfig = async () => {
+    const saved = await saveBloggerOAuthConfigInternal();
+
+    if (saved) {
+      toast.success('Saved Google Blogger OAuth credentials! Click Connect Google Blogger to authorize.');
+    }
+  };
+
+  const handleSaveAndConnectBloggerOAuth = async () => {
+    const saved = await saveBloggerOAuthConfigInternal();
+
+    if (saved) {
+      await handleConnectBloggerOAuth();
+    }
+  };
+
+  const handleRefreshBloggerOAuthStatus = async () => {
+    setBloggerError(null);
+    setBloggerOAuthBusy(true);
+
+    try {
+      const status = await fetchBloggerOAuthStatus();
+
+      if (!status) {
+        toast.info('Could not refresh Blogger status right now.');
+      } else if (status.connected) {
+        toast.success(
+          status.blogsCount > 0
+            ? `Refreshed Blogger account (${status.blogsCount} blog${status.blogsCount === 1 ? '' : 's'} found).`
+            : 'Connected to Google Blogger, but no blogs were returned for this account yet.',
+        );
+      } else if (status.sessionExpired) {
+        toast.warn('Your Google Blogger session expired. Click Connect Google Blogger to sign in again.');
+      } else {
+        toast.info('Not signed in to Google Blogger yet.');
+      }
+    } finally {
+      setBloggerOAuthBusy(false);
     }
   };
 
@@ -876,6 +952,7 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
 
       setBloggerOAuthConnected(false);
       setBloggerHasRefreshToken(false);
+      setBloggerOAuthSessionExpired(false);
       setBloggerOAuthBlogs([]);
       setBloggerClientIdInput('');
       setBloggerClientSecretInput('');
@@ -898,6 +975,7 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
       });
       setBloggerOAuthConnected(false);
       setBloggerHasRefreshToken(false);
+      setBloggerOAuthSessionExpired(false);
       setBloggerOAuthBlogs([]);
       toast.info('Disconnected Google Blogger account.');
     } catch (error) {
@@ -1293,6 +1371,14 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
     } finally {
       setRewritingSectionId(null);
     }
+  };
+
+  const handleApplyTemplate = (template: BlogPostTemplate, options: ApplyTemplateOptions) => {
+    const patch = buildDraftPatchFromTemplate(template, activeDraft, options);
+    updateActiveDraft(patch);
+    setCoverImageError(false);
+    setAiError(null);
+    toast.success(`Applied "${template.name}" template.`);
   };
 
   const handleAddBlankSection = () => {
@@ -2053,6 +2139,17 @@ Output ONLY the revised snippet text inside "body". Do not wrap in quotes or add
                     className="rounded-md px-2.5 py-1 text-xs font-medium transition whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     Article Editor
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewTab('templates')}
+                    style={{
+                      backgroundColor: viewTab === 'templates' ? '#6D28D9' : 'transparent',
+                      color: viewTab === 'templates' ? '#FFFFFF' : '#9CA3AF',
+                    }}
+                    className="rounded-md px-2.5 py-1 text-xs font-medium transition whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Templates &amp; Layouts
                   </button>
                   <button
                     type="button"
@@ -3078,7 +3175,7 @@ Output ONLY the revised snippet text inside "body". Do not wrap in quotes or add
                         <p className="text-xs text-gray-400">
                           Or write manually right now by adding a paragraph section, Key Takeaways, or FAQ block.
                         </p>
-                        <div className="pt-1">
+                        <div className="pt-1 flex flex-wrap items-center justify-center gap-2.5">
                           <button
                             type="button"
                             onClick={handleAddBlankSection}
@@ -3087,6 +3184,15 @@ Output ONLY the revised snippet text inside "body". Do not wrap in quotes or add
                           >
                             <Plus size={13} />
                             <span>Write First Paragraph Section</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setViewTab('templates')}
+                            style={{ backgroundColor: '#6D28D9' }}
+                            className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold text-white hover:opacity-95 cursor-pointer"
+                          >
+                            <LayoutTemplate size={13} />
+                            <span>Browse Post Templates</span>
                           </button>
                         </div>
                       </div>
@@ -3456,6 +3562,20 @@ Output ONLY the revised snippet text inside "body". Do not wrap in quotes or add
                   </div>
                 )}
 
+                {viewTab === 'templates' && (
+                  <BlogTemplatesAndLayoutsTab
+                    activeDraft={activeDraft}
+                    copiedFormat={copiedFormat}
+                    onApplyTemplate={handleApplyTemplate}
+                    onSelectBloggerLayout={(layoutId: BloggerLayoutId) => {
+                      updateActiveDraft({ bloggerLayout: layoutId });
+                      toast.success('Updated Blogger post layout.');
+                    }}
+                    onCopyBloggerHtml={() => void handleCopy('blogger-html')}
+                    onOpenExternalPublish={() => setViewTab('external-publish')}
+                  />
+                )}
+
                 {viewTab === 'seo-preview' && (
                   <Suspense fallback={<StudioTabLoadingFallback label="Loading SEO preview…" />}>
                     <LazyBlogSeoPreviewTab
@@ -3572,9 +3692,12 @@ Output ONLY the revised snippet text inside "body". Do not wrap in quotes or add
                       setBloggerClientSecretInput={setBloggerClientSecretInput}
                       bloggerOAuthConfigBusy={bloggerOAuthConfigBusy}
                       onSaveBloggerOAuthConfig={() => void handleSaveBloggerOAuthConfig()}
+                      onSaveAndConnectBloggerOAuth={() => void handleSaveAndConnectBloggerOAuth()}
                       onClearBloggerOAuthConfig={() => void handleClearBloggerOAuthConfig()}
                       bloggerOAuthConnected={bloggerOAuthConnected}
                       bloggerHasRefreshToken={bloggerHasRefreshToken}
+                      bloggerOAuthSessionExpired={bloggerOAuthSessionExpired}
+                      bloggerHasServerApiKey={bloggerHasServerApiKey}
                       bloggerOAuthBlogs={bloggerOAuthBlogs}
                       bloggerOAuthBusy={bloggerOAuthBusy}
                       bloggerLookupBusy={bloggerLookupBusy}
@@ -3591,9 +3714,14 @@ Output ONLY the revised snippet text inside "body". Do not wrap in quotes or add
                       bloggerPublishedUrl={bloggerPublishedUrl}
                       onDownloadBloggerXml={handleDownloadBloggerXml}
                       onConnectBloggerOAuth={() => void handleConnectBloggerOAuth()}
+                      onRefreshBloggerOAuthStatus={() => void handleRefreshBloggerOAuthStatus()}
                       onDisconnectBloggerOAuth={() => void handleDisconnectBloggerOAuth()}
                       onLookupBloggerByUrl={() => void handleLookupBloggerByUrl()}
                       onPublishBlogger={() => void handlePublishBlogger()}
+                      onSelectBloggerLayout={(layoutId: BloggerLayoutId) => {
+                        updateActiveDraft({ bloggerLayout: layoutId });
+                      }}
+                      onOpenTemplatesAndLayouts={() => setViewTab('templates')}
                     />
                   </Suspense>
                 )}

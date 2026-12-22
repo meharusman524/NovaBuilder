@@ -93,17 +93,26 @@ export class EnhancedStreamingMessageParser extends StreamingMessageParser {
   }
 
   parse(messageId: string, input: string, isFinal = false): string {
-    const normalizedInput = this._normalizeToolCallText(messageId, input, isFinal);
+    let normalizedInput = this._normalizeToolCallText(messageId, input, isFinal);
+    normalizedInput = this._wrapBareActionsAndFileTags(messageId, normalizedInput, isFinal);
+
+    if (isFinal) {
+      normalizedInput = this._closeTruncatedOutput(normalizedInput);
+    }
 
     /*
      * Wrap stray fenced code blocks even if the message already contains a boltArtifact,
      * without touching anything inside existing <boltArtifact>...</boltArtifact> blocks.
      */
-    const enhancedInput = this._hasDetectedArtifacts(normalizedInput)
+    let enhancedInput = this._hasDetectedArtifacts(normalizedInput)
       ? this._wrapCodeBlocksOutsideArtifacts(messageId, normalizedInput)
       : this._detectAndWrapCodeBlocks(messageId, normalizedInput);
 
-    if (enhancedInput === normalizedInput) {
+    if (isFinal) {
+      enhancedInput = this._closeTruncatedOutput(enhancedInput);
+    }
+
+    if (enhancedInput === normalizedInput && enhancedInput === input) {
       const output = super.parse(messageId, normalizedInput);
       this._lastEmittedOutput.set(messageId, (this._lastEmittedOutput.get(messageId) || '') + output);
 
@@ -182,6 +191,110 @@ export class EnhancedStreamingMessageParser extends StreamingMessageParser {
     return `<boltArtifact id="${artifactId}" title="${title}" type="bundled"><boltAction type="file" filePath="${write.filePath}">${safeContent}</boltAction></boltArtifact>`;
   }
 
+  private _wrapBareActionsAndFileTags(messageId: string, input: string, isFinal: boolean): string {
+    if (!input.includes('<boltAction') && !input.includes('<file ') && !input.includes('<write_file')) {
+      return input;
+    }
+
+    const transformOutside = (segment: string): string => {
+      let updated = segment;
+
+      // Wrap standalone <file path="...">...</file> or <write_file path="...">...</write_file>
+      updated = updated.replace(
+        /<(?:file|write_file)\b[^>]*(?:filePath|path)=["']([^"']+)["'][^>]*>([\s\S]*?)<\/(?:file|write_file)>/gi,
+        (match, rawPath, body) => {
+          const normalized = this._normalizeFilePath(rawPath);
+
+          if (!this._isValidFilePath(normalized)) {
+            return match;
+          }
+
+          const artifactId = `file-tag-${messageId}-${this._artifactCounter++}`;
+
+          return this._wrapInArtifact(artifactId, normalized, String(body).replace(/^\r?\n/, ''));
+        },
+      );
+
+      // Wrap bare <boltAction ...>...</boltAction> tags emitted without an outer <boltArtifact>
+      const bareActionPattern = isFinal
+        ? /(<boltAction\b[^>]*>[\s\S]*?(?:<\/boltAction>|$))/gi
+        : /(<boltAction\b[^>]*>[\s\S]*?<\/boltAction>)/gi;
+
+      updated = updated.replace(bareActionPattern, (actionMatch) => {
+        const closedAction = actionMatch.endsWith('</boltAction>') ? actionMatch : `${actionMatch}\n</boltAction>`;
+        const filePathMatch = closedAction.match(/\b(?:filePath|path)=["']([^"']+)["']/i);
+        const title = filePathMatch?.[1]?.split('/').pop() || 'Project Update';
+        const artifactId = `bare-action-${messageId}-${this._artifactCounter++}`;
+
+        return `<boltArtifact id="${artifactId}" title="${title}" type="bundled">\n${closedAction}\n</boltArtifact>`;
+      });
+
+      return updated;
+    };
+
+    const parts: string[] = [];
+    const artifactRegex = /<boltArtifact\b[\s\S]*?(?:<\/boltArtifact>|$)/gi;
+
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
+
+    while ((match = artifactRegex.exec(input)) !== null) {
+      parts.push(transformOutside(input.slice(lastIndex, match.index)));
+      parts.push(match[0]);
+      lastIndex = match.index + match[0].length;
+    }
+
+    parts.push(transformOutside(input.slice(lastIndex)));
+
+    return parts.join('');
+  }
+
+  private _closeTruncatedOutput(input: string): string {
+    let closed = input;
+
+    // Close an unclosed trailing code fence when preceded by text outside an open boltArtifact
+    if (!this._hasUnclosedArtifact(closed)) {
+      const fenceLines = closed.match(/^```/gm);
+
+      if (fenceLines && fenceLines.length % 2 === 1) {
+        closed = `${closed}\n\`\`\``;
+      }
+
+      return closed;
+    }
+
+    const lastArtifactOpen = closed.lastIndexOf('<boltArtifact');
+    const lastArtifactClose = closed.lastIndexOf('</boltArtifact>');
+
+    if (lastArtifactOpen > lastArtifactClose) {
+      const openTagClose = closed.indexOf('>', lastArtifactOpen);
+
+      if (openTagClose !== -1) {
+        const tail = closed.slice(openTagClose + 1);
+        const lastActionOpen = tail.lastIndexOf('<boltAction');
+        const lastActionClose = tail.lastIndexOf('</boltAction>');
+
+        if (lastActionOpen > lastActionClose && tail.indexOf('>', lastActionOpen) !== -1) {
+          closed = `${closed}\n</boltAction>`;
+        }
+
+        closed = `${closed}\n</boltArtifact>`;
+      }
+    }
+
+    return closed;
+  }
+
+  private _hasUnclosedArtifact(input: string): boolean {
+    const lastOpen = input.lastIndexOf('<boltArtifact');
+
+    if (lastOpen === -1) {
+      return false;
+    }
+
+    return lastOpen > input.lastIndexOf('</boltArtifact>');
+  }
+
   private _hasDetectedArtifacts(input: string): boolean {
     return input.includes('<boltArtifact') || input.includes('</boltArtifact>');
   }
@@ -247,10 +360,10 @@ export class EnhancedStreamingMessageParser extends StreamingMessageParser {
         type: 'file_path',
       },
 
-      // Pattern 2: Explicit file creation mentions
+      // Pattern 2: Explicit file creation mentions (including markdown heading/bold/numbered prefixes)
       {
         regex:
-          /(?:create|update|modify|edit|write|add|generate|save\s+as|save\s+to|here'?s?|file:?)\s+(?:a\s+)?(?:new\s+)?(?:file\s+)?(?:called\s+)?[`'"]*([\/\w\-\.]+\.\w+)[`'"]*:?\s*\r?\n+```(\w*)\r?\n([\s\S]*?)```/gi,
+          /(?:^|\r?\n)\s*(?:#{1,6}\s+|(?:[-*]|\d+\.)\s+|\*\*|\*)*(?:create|update|modify|edit|write|add|generate|save\s+as|save\s+to|here'?s?|file:?)\s+(?:a\s+)?(?:new\s+)?(?:file\s+)?(?:called\s+)?[`'"]*([\/\w\-\.]+\.\w+)[`'"]*(?:\*\*|\*)?:?\s*\r?\n+```(\w*)\r?\n([\s\S]*?)```/gim,
         type: 'explicit_create',
       },
 
@@ -267,10 +380,10 @@ export class EnhancedStreamingMessageParser extends StreamingMessageParser {
         type: 'in_filename',
       },
 
-      // Pattern 5: Structured files (package.json, components)
+      // Pattern 5: Structured files (package.json, HTML documents, standalone components)
       {
         regex:
-          /```(?:json|jsx?|tsx?|html?|vue|svelte)\r?\n(\{[\s\S]*?"(?:name|version|scripts|dependencies|devDependencies)"[\s\S]*?\}|<\w+[^>]*>[\s\S]*?<\/\w+>[\s\S]*?)```/gi,
+          /```(json|jsx?|tsx?|html?|vue|svelte)\r?\n(\{[\s\S]*?"(?:name|version|scripts|dependencies|devDependencies)"[\s\S]*?\}|(?:<!DOCTYPE\s+html[^>]*>\s*)?<\w+[^>]*>[\s\S]*?<\/\w+>[\s\S]*?)\s*```/gi,
         type: 'structured_file',
       },
     ];
@@ -311,8 +424,13 @@ export class EnhancedStreamingMessageParser extends StreamingMessageParser {
             return match;
           }
         } else if (pattern.type === 'structured_file') {
-          content = args[0];
-          language = pattern.regex.source.includes('json') ? 'json' : 'jsx';
+          language = String(args[0] || '').toLowerCase();
+          content = args[1];
+
+          if (this._hasExampleOnlyContext(enhanced, match, content)) {
+            return match;
+          }
+
           filePath = this._inferFileNameFromContent(content, language);
         } else {
           // file_path, explicit_create, in_filename patterns
@@ -343,7 +461,8 @@ export class EnhancedStreamingMessageParser extends StreamingMessageParser {
             pattern.type === 'fence_filename' ||
             pattern.type === 'explicit_create' ||
             pattern.type === 'comment_filename' ||
-            pattern.type === 'file_path';
+            pattern.type === 'file_path' ||
+            (pattern.type === 'structured_file' && (filePath === '/package.json' || filePath === '/index.html'));
 
           if (!isExplicitFilePattern) {
             return match; // Return original if no context
@@ -467,6 +586,19 @@ ${content.trim()}
     return true;
   }
 
+  private _hasExampleOnlyContext(input: string, match: string, content: string): boolean {
+    const matchIndex = input.indexOf(match);
+    const before = matchIndex === -1 ? '' : input.slice(Math.max(0, matchIndex - 160), matchIndex);
+    const lastProseLine = before.split(/\r?\n/).slice(-2).join('\n');
+
+    const commentLines = content
+      .split(/\r?\n/, 3)
+      .filter((line) => /^\s*(?:\/\/|#|\/\*|<!--)/.test(line))
+      .join('\n');
+
+    return /\b(?:example|usage|demo|sample|snippet|illustration)\b/i.test(`${lastProseLine}\n${commentLines}`);
+  }
+
   private _hasFileContext(input: string, codeBlockMatch: string): boolean {
     // Check if there's explicit file context around the code block
     const matchIndex = input.indexOf(codeBlockMatch);
@@ -484,14 +616,24 @@ ${content.trim()}
       /\b(file|filename|filepath)\s*[:=]/i,
       /\b(in|to|as)\s+[`'"]?[\w\-\.\/]+\.[a-z]{2,4}[`'"]?/i,
       /\b(component|module|class|function)\s+\w+/i,
+      /^\s*(?:<!doctype\s+html|<html\b)/i,
+      /"dependencies"\s*:/i,
     ];
 
-    const contextText = beforeContext + afterContext;
+    const contextText = beforeContext + afterContext + codeBlockMatch.slice(0, 120);
 
     return fileContextPatterns.some((pattern) => pattern.test(contextText));
   }
 
   private _inferFileNameFromContent(content: string, language: string): string {
+    if (language === 'json' && /"(?:name|scripts|dependencies|devDependencies)"\s*:/.test(content)) {
+      return '/package.json';
+    }
+
+    if (language === 'html' || language === 'htm' || /^\s*(?:<!doctype\s+html|<html\b)/i.test(content)) {
+      return '/index.html';
+    }
+
     // Try to infer component name from content
     const componentMatch = content.match(
       /(?:function|class|const|export\s+default\s+function|export\s+function)\s+(\w+)/,

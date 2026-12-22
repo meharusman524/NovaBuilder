@@ -9,10 +9,15 @@ import type { ArtifactState } from '~/lib/stores/workbench';
  * Hoisted above the imports, and nanostores is imported inside it because the
  * factory runs before the file's own imports are initialised.
  */
-const { artifacts } = await vi.hoisted(async () => {
-  const { map } = await import('nanostores');
+const { artifacts, lastAiEditCheckpoint, isRestoringCheckpoint, rollbackToCheckpoint } = await vi.hoisted(async () => {
+  const { atom, map } = await import('nanostores');
 
-  return { artifacts: map<Record<string, unknown>>({}) };
+  return {
+    artifacts: map<Record<string, unknown>>({}),
+    lastAiEditCheckpoint: atom<unknown>(undefined),
+    isRestoringCheckpoint: atom<boolean>(false),
+    rollbackToCheckpoint: vi.fn(async () => ({ restoredCount: 1, removedCount: 0 })),
+  };
 });
 
 /*
@@ -22,6 +27,9 @@ const { artifacts } = await vi.hoisted(async () => {
 vi.mock('~/lib/stores/workbench', () => ({
   workbenchStore: {
     artifacts,
+    lastAiEditCheckpoint,
+    isRestoringCheckpoint,
+    rollbackToCheckpoint,
     showWorkbench: { get: () => false, set: vi.fn() },
     currentView: { get: () => 'code', set: vi.fn() },
     setSelectedFile: vi.fn(),
@@ -151,5 +159,37 @@ describe('Artifact', () => {
     expect(container).toHaveTextContent('Project Created');
     expect(container).toHaveTextContent('Initial files created');
     expect(container.getElementsByClassName('i-svg-spinners:90-ring-with-bg')).toHaveLength(0);
+  });
+
+  it('shows instant Rollback button when lastAiEditCheckpoint matches messageId and triggers rollback', () => {
+    lastAiEditCheckpoint.set({
+      id: 'cp-ai-1',
+      messageId: 'message-ai',
+      label: 'Before AI edits',
+      createdAt: Date.now(),
+      filePaths: ['src/App.tsx', 'src/index.css'],
+    });
+    artifacts.set({
+      setup: {
+        id: 'setup',
+        title: 'AI Build',
+        type: 'text',
+        closed: true,
+        runner: { actions: map({ f1: { type: 'file', filePath: 'src/App.tsx', status: 'complete', content: '' } }) },
+      },
+    });
+
+    const { getByRole, container } = render(<Artifact messageId="message-ai" artifactId="setup" />);
+    expect(container).toHaveTextContent('Checkpoint saved before applying 2 files');
+
+    const rollbackButton = getByRole('button', { name: 'Rollback' });
+    act(() => {
+      rollbackButton.click();
+    });
+
+    expect(rollbackToCheckpoint).toHaveBeenCalledWith('cp-ai-1');
+    act(() => {
+      lastAiEditCheckpoint.set(undefined);
+    });
   });
 });

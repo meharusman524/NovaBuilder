@@ -1,5 +1,6 @@
 import type { WebContainer } from '@webcontainer/api';
 import { atom } from 'nanostores';
+import type { PreviewErrorPayload } from '~/lib/runtime/preview-error-detector';
 import { webcontainer } from '~/lib/webcontainer';
 
 // Extend Window interface to include our custom property
@@ -79,6 +80,11 @@ export function resolveActivePreviewIndex(
   return Math.max(0, previews.length - 1);
 }
 
+export interface PreviewsStoreOptions {
+  onPreviewError?: (payload: PreviewErrorPayload) => void;
+  onPreviewErrorCleared?: () => void;
+}
+
 export class PreviewsStore {
   #availablePreviews = new Map<number, PreviewInfo>();
   #webcontainer: Promise<WebContainer>;
@@ -89,11 +95,13 @@ export class PreviewsStore {
   #storageChannel?: BroadcastChannel;
   #unregisterStorageSync?: () => void;
   #disposed = false;
+  #options: PreviewsStoreOptions;
 
   previews = atom<PreviewInfo[]>([]);
 
-  constructor(webcontainerPromise: Promise<WebContainer>) {
+  constructor(webcontainerPromise: Promise<WebContainer>, options: PreviewsStoreOptions = {}) {
     this.#webcontainer = webcontainerPromise;
+    this.#options = options;
     this.#broadcastChannel = this.#maybeCreateChannel(PREVIEW_CHANNEL);
     this.#storageChannel = this.#maybeCreateChannel('storage-sync-channel');
 
@@ -105,10 +113,11 @@ export class PreviewsStore {
           return;
         }
 
-        const { type, previewId, timestamp } = data as {
+        const { type, previewId, timestamp, error } = data as {
           type?: string;
           previewId?: string;
           timestamp?: number;
+          error?: PreviewErrorPayload;
         };
 
         if (type === 'file-change' && typeof previewId === 'string') {
@@ -119,6 +128,10 @@ export class PreviewsStore {
             this.#lastUpdate.set(previewId, eventTimestamp);
             this.refreshPreview(previewId);
           }
+        } else if (type === 'preview-error' && error && typeof error === 'object') {
+          this.#options.onPreviewError?.(error);
+        } else if (type === 'preview-error-cleared') {
+          this.#options.onPreviewErrorCleared?.();
         }
       };
     }

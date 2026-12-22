@@ -25,12 +25,14 @@ export default class LMStudioProvider extends BaseProvider {
       defaultApiTokenKey: 'LMSTUDIO_API_KEY',
     });
 
-    let baseUrl = normalizeProviderBaseUrl(resolved.baseUrl || 'http://localhost:1234', {
+    let baseUrl = normalizeProviderBaseUrl(resolved.baseUrl || 'http://127.0.0.1:1234', {
       allowLocal: true,
       stripEndpointSuffixes: true,
     });
 
-    baseUrl = baseUrl.replace(/\/+(?:v1)?\/?$/i, '');
+    baseUrl = baseUrl
+      .replace(/\/+(?:v1)?\/?$/i, '')
+      .replace(/^(https?:\/\/)(?:localhost|\[::1\]|::1)(?=(?::|\/|$))/i, '$1127.0.0.1');
     baseUrl = this.resolveDockerUrl(baseUrl, serverEnv);
 
     return { baseUrl, apiKey: resolved.apiKey };

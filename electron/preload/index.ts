@@ -95,3 +95,10 @@ contextBridge.exposeInMainWorld('imageEngine', {
     };
   },
 });
+
+contextBridge.exposeInMainWorld('desktopRuntime', {
+  getCapabilities: () => ipcRenderer.invoke('desktop-runtime:get-capabilities'),
+  checkOllama: (baseUrl?: string) => ipcRenderer.invoke('desktop-runtime:check-ollama', baseUrl),
+  startOllama: (baseUrl?: string) => ipcRenderer.invoke('desktop-runtime:start-ollama', baseUrl),
+  openOllamaDownload: () => ipcRenderer.invoke('desktop-runtime:open-ollama-download'),
+});

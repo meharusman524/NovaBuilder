@@ -1,7 +1,24 @@
 import ignore from 'ignore';
 import { STARTER_TEMPLATES } from './constants';
+import {
+  buildStarterManifestSummary,
+  getInstantStarterFiles,
+  type StarterTemplateFile,
+} from './instantStarterTemplates';
 import { createCommandActionsString, detectProjectCommands } from './projectCommands';
 import type { ProviderInfo } from '~/types/model';
+
+const TEMPLATE_CACHE_TTL_MS = 10 * 60 * 1000;
+const TEMPLATE_FETCH_TIMEOUT_MS = 4500;
+const templateFilesCache = new Map<string, { files: StarterTemplateFile[]; expiresAt: number }>();
+
+export function clearStarterTemplateCache() {
+  templateFilesCache.clear();
+}
+
+function shouldUseTemplateCache(): boolean {
+  return typeof window !== 'undefined' && process.env.NODE_ENV !== 'test';
+}
 
 export const selectStarterTemplate = async (options: { message: string; model?: string; provider?: ProviderInfo }) => {
   const { message } = options;
@@ -46,25 +63,57 @@ export const selectStarterTemplate = async (options: { message: string; model?: 
   };
 };
 
-const getGitHubRepoContent = async (
-  repoName: string,
-  signal?: AbortSignal,
-): Promise<{ name: string; path: string; content: string }[]> => {
+const getGitHubRepoContent = async (repoName: string, signal?: AbortSignal): Promise<StarterTemplateFile[]> => {
+  if (shouldUseTemplateCache()) {
+    const cached = templateFilesCache.get(repoName);
+
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.files;
+    }
+  }
+
+  const controller = new AbortController();
+
+  const timeoutId = setTimeout(
+    () => controller.abort(new Error('Starter template fetch timed out')),
+    TEMPLATE_FETCH_TIMEOUT_MS,
+  );
+
+  const forwardAbort = () => controller.abort(signal?.reason);
+
+  if (signal) {
+    if (signal.aborted) {
+      clearTimeout(timeoutId);
+      throw signal.reason instanceof Error ? signal.reason : new Error('Aborted');
+    }
+
+    signal.addEventListener('abort', forwardAbort, { once: true });
+  }
+
   try {
     // Instead of directly fetching from GitHub, use our own API endpoint as a proxy
-    const response = await fetch(`/api/github-template?repo=${encodeURIComponent(repoName)}`, { signal });
+    const response = await fetch(`/api/github-template?repo=${encodeURIComponent(repoName)}`, {
+      signal: controller.signal,
+    });
 
     if (!response.ok) {
       throw new Error(`HTTP error! status: ${response.status}`);
     }
 
     // Our API will return the files in the format we need
-    const files = (await response.json()) as any;
+    const files = (await response.json()) as StarterTemplateFile[];
+
+    if (shouldUseTemplateCache() && Array.isArray(files) && files.length > 0) {
+      templateFilesCache.set(repoName, { files, expiresAt: Date.now() + TEMPLATE_CACHE_TTL_MS });
+    }
 
     return files;
   } catch (error) {
     console.error('Error fetching release contents:', error);
     throw error;
+  } finally {
+    clearTimeout(timeoutId);
+    signal?.removeEventListener('abort', forwardAbort);
   }
 };
 
@@ -76,10 +125,30 @@ export async function getTemplates(templateName: string, title?: string, signal?
   }
 
   const githubRepo = template.githubRepo;
-  const files = await getGitHubRepoContent(githubRepo, signal);
+
+  let files: StarterTemplateFile[];
+
+  try {
+    files = await getGitHubRepoContent(githubRepo, signal);
+  } catch (error) {
+    const instantFallback = !signal?.aborted ? getInstantStarterFiles(template.name) : null;
+
+    if (!instantFallback) {
+      throw error;
+    }
+
+    console.warn(`Using instant built-in starter for "${template.name}" after remote fetch error:`, error);
+    files = instantFallback;
+  }
 
   if (!files.length) {
-    throw new Error('The starter template did not contain any files.');
+    const instantFallback = !signal?.aborted ? getInstantStarterFiles(template.name) : null;
+
+    if (instantFallback) {
+      files = instantFallback;
+    } else {
+      throw new Error('The starter template did not contain any files.');
+    }
   }
 
   let filteredFiles = files;
@@ -186,13 +255,16 @@ If you need to make changes to functionality, create new files instead of modify
 `;
   }
 
+  const manifestSummary = buildStarterManifestSummary(filesToImport.files);
+
   userMessage += `
 ---
-The template files are now in the active project. Read relevant existing files with numbered: true, then edit them using project_replace_lines with startLine, endLine, and the read revision as expectedRevision. Use project_write_file to create a file or replace its complete contents.
+${manifestSummary}
+Use project_read_file (numbered: true) only for files you need to patch with project_replace_lines, and use project_write_file to write complete files directly.
 ---
 Now that the Template is imported please continue with my original request
 
-The user's original prompt is authorization to complete the requested work. Record a brief plan with observable completion criteria, then implement it now. Do not stop after a plan, ask whether to proceed, or wait for another user message. Inspect and patch the relevant starter files, install dependencies if needed, start the app, and run relevant checks. Repair failures and continue until the requested app is implemented, verified, and running.
+The user's original prompt is authorization to complete the requested work. Record a brief plan with observable completion criteria, then implement it now. Do not stop after a plan, ask whether to proceed, or wait for another user message. Implement clean, responsive, production-ready UI with real interactive state, inspect or install dependencies if needed, start the app, and run relevant checks. Repair failures and continue until the requested app is implemented, verified, and running.
 `;
 
   return {

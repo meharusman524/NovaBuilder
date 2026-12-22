@@ -744,4 +744,215 @@ describe('BlogStudioModal UI & publishing flows', () => {
     expect(allLocalStorage).not.toContain('GOCSPX-secret-value');
     expect(allLocalStorage).not.toContain('my-client.apps.googleusercontent.com');
   });
+
+  it('supports 1-click Save & Connect Google Blogger, shows readiness steps, and refreshes connected blogs', async () => {
+    let savedConfig = false;
+    let statusCalls = 0;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = String(input);
+
+      if (urlStr.includes('/api/blog/blogger-oauth/status')) {
+        statusCalls += 1;
+
+        if (statusCalls === 1) {
+          return {
+            ok: true,
+            json: async () => ({
+              configured: false,
+              usingCustomCredentials: false,
+              hasApiKey: false,
+              callbackUrl: 'https://ais.example.run.app/auth/blogger/callback',
+              connected: false,
+              hasRefreshToken: false,
+              blogs: [],
+            }),
+          } as Response;
+        }
+
+        return {
+          ok: true,
+          json: async () => ({
+            configured: true,
+            usingCustomCredentials: true,
+            hasApiKey: false,
+            callbackUrl: 'https://ais.example.run.app/auth/blogger/callback',
+            connected: true,
+            hasRefreshToken: true,
+            blogs: [{ id: '11223344', name: 'Nova Engineering Blog', url: 'https://novaeng.blogspot.com/' }],
+          }),
+        } as Response;
+      }
+
+      if (urlStr.includes('/api/blog/blogger-oauth/config') && init?.method === 'POST') {
+        savedConfig = true;
+
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            configured: true,
+            usingCustomCredentials: true,
+            hasApiKey: false,
+            callbackUrl: 'https://ais.example.run.app/auth/blogger/callback',
+          }),
+        } as Response;
+      }
+
+      if (urlStr.includes('/api/blog/blogger-oauth/url')) {
+        return {
+          ok: savedConfig,
+          status: savedConfig ? 200 : 400,
+          json: async () => ({
+            configured: savedConfig,
+            callbackUrl: 'https://ais.example.run.app/auth/blogger/callback',
+            url: savedConfig ? 'https://accounts.google.com/o/oauth2/v2/auth?client_id=oneclick' : undefined,
+          }),
+        } as Response;
+      }
+
+      return { ok: true, json: async () => ({}) } as Response;
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => ({ closed: true }) as unknown as Window);
+
+    try {
+      render(
+        <MemoryRouter>
+          <BlogStudioModal open={true} onClose={vi.fn()} initialTopic="One-Click Blogger OAuth Test" />
+        </MemoryRouter>,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: 'WordPress & Blogger' }));
+
+      // Readiness checklist appears with 3 guided steps
+      expect(await screen.findByLabelText('Blogger publishing readiness')).toBeTruthy();
+      expect(screen.getByText('1. OAuth App')).toBeTruthy();
+      expect(screen.getByText('2. Google Sign-In')).toBeTruthy();
+      expect(screen.getByText('3. Target Blog')).toBeTruthy();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Set up' }));
+      fireEvent.change(await screen.findByLabelText('Google OAuth Client ID'), {
+        target: { value: 'oneclick-client.apps.googleusercontent.com' },
+      });
+      fireEvent.change(screen.getByLabelText('Google OAuth Client Secret'), {
+        target: { value: 'GOCSPX-oneclick-secret' },
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Save & Connect Google Blogger' }));
+
+      await waitFor(() => {
+        expect(savedConfig).toBe(true);
+        expect(openSpy).toHaveBeenCalledWith(
+          'https://accounts.google.com/o/oauth2/v2/auth?client_id=oneclick',
+          'novabuilder-blogger-oauth',
+          expect.any(String),
+        );
+      });
+
+      // Simulate OAuth callback popup completion message
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          data: { type: 'BLOGGER_OAUTH_SUCCESS' },
+          origin: window.location.origin,
+        }),
+      );
+
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'Refresh Blogs' })).toBeTruthy();
+        expect((screen.getByLabelText(/Blogger Blog ID/) as HTMLInputElement).value).toBe('11223344');
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh Blogs' }));
+
+      await waitFor(() => {
+        expect(statusCalls).toBeGreaterThanOrEqual(3);
+      });
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it('browses built-in professional templates, applies with Undo support, and updates Blogger pre-designed layouts in preview & export', async () => {
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: writeTextMock },
+    });
+
+    render(
+      <MemoryRouter>
+        <BlogStudioModal open={true} onClose={vi.fn()} initialTopic="Cloudflare Workers Caching" />
+      </MemoryRouter>,
+    );
+
+    // Empty editor state shows quick Browse Post Templates CTA
+    fireEvent.click(screen.getByRole('button', { name: 'Browse Post Templates' }));
+
+    // Templates & Layouts view renders filter buttons, templates, and live Blogger preview iframe
+    expect(await screen.findByText('Professional Blog Post Templates')).toBeTruthy();
+    expect(screen.getByText('Pre-Designed Blogger Post Layouts')).toBeTruthy();
+
+    // Filter by Reviews and apply Product Review & Verdict template
+    fireEvent.click(screen.getByRole('button', { name: 'Reviews' }));
+    expect(screen.getByText('Product Review & Verdict', { selector: 'h4' })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Use Template' }));
+
+    await waitFor(() => {
+      const iframe = screen.getByTitle('Blogger post layout preview') as HTMLIFrameElement;
+      expect(iframe.getAttribute('srcdoc') || iframe.srcdoc).toContain('Quick Verdict');
+      expect(iframe.getAttribute('srcdoc') || iframe.srcdoc).toContain('Cloudflare Workers Caching');
+    });
+
+    // Switch layout directly to Step-by-Step Tutorial via radiogroup
+    const tutorialRadio = screen.getByRole('radio', { name: /Step-by-Step Tutorial/i });
+    fireEvent.click(tutorialRadio);
+
+    await waitFor(() => {
+      const iframe = screen.getByTitle('Blogger post layout preview') as HTMLIFrameElement;
+      const doc = iframe.getAttribute('srcdoc') || iframe.srcdoc;
+      expect(doc).toContain('data-blogger-layout="tutorial-guide"');
+      expect(doc).toContain('[01]');
+    });
+
+    // Copy Blogger HTML from Templates & Layouts copies the tutorial-guide layout HTML
+    fireEvent.click(screen.getByRole('button', { name: 'Copy Blogger HTML' }));
+    await waitFor(() => {
+      expect(writeTextMock).toHaveBeenCalled();
+
+      const copiedHtml = writeTextMock.mock.calls.at(-1)?.[0] as string;
+      expect(copiedHtml).toContain('data-blogger-layout="tutorial-guide"');
+    });
+
+    // Jump to WordPress & Blogger tab and verify Blogger Post Layout selector stays synced
+    fireEvent.click(screen.getByRole('button', { name: /Export \/ Upload to Blogger/i }));
+
+    const layoutSelect = (await screen.findByLabelText('Blogger post layout')) as HTMLSelectElement;
+    expect(layoutSelect.value).toBe('tutorial-guide');
+
+    // Change layout directly in WordPress & Blogger tab and verify copied HTML updates
+    fireEvent.change(layoutSelect, { target: { value: 'comparison-brief' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Copy Blogger Post HTML' }));
+
+    await waitFor(() => {
+      const copiedHtml = writeTextMock.mock.calls.at(-1)?.[0] as string;
+      expect(copiedHtml).toContain('data-blogger-layout="comparison-brief"');
+    });
+
+    // Verify Article Editor populated template sections & supports Undo
+    fireEvent.click(screen.getByRole('button', { name: 'Article Editor' }));
+
+    const titleInput = screen.getByLabelText(/Article Title \(H1\)/i) as HTMLInputElement;
+    expect(titleInput.value).toContain('Cloudflare Workers Caching');
+    expect(screen.getByDisplayValue('Buyer Questions Answered (FAQ)')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+    fireEvent.click(screen.getByRole('button', { name: 'WordPress & Blogger' }));
+    await waitFor(() => {
+      const revertedSelect = screen.getByLabelText('Blogger post layout') as HTMLSelectElement;
+      expect(revertedSelect.value).toBe('tutorial-guide');
+    });
+  });
 });

@@ -1,4 +1,4 @@
-import { Check, Copy, FileCode2, X } from 'lucide-react';
+import { Check, Copy, FileCode2, RotateCcw, X } from 'lucide-react';
 import { memo, useEffect, useState } from 'react';
 import type { BundledLanguage } from 'shiki';
 import styles from './CodeBlock.module.scss';
@@ -153,7 +153,14 @@ export const CodeBlock = memo(
     const [showApply, setShowApply] = useState(false);
     const [targetPath, setTargetPath] = useState('');
     const [saving, setSaving] = useState(false);
-    const [applyMessage, setApplyMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+    const [applyMessage, setApplyMessage] = useState<{
+      type: 'success' | 'error';
+      text: string;
+      checkpointId?: string;
+    } | null>(null);
+
+    const [rollingBack, setRollingBack] = useState(false);
 
     const copyToClipboard = () => {
       if (copied) {
@@ -187,10 +194,18 @@ export const CodeBlock = memo(
       setApplyMessage(null);
 
       try {
-        await workbenchStore.saveFileContent(normalized.fullPath, code);
+        let checkpointId: string | undefined;
+
+        if (typeof workbenchStore.applyCodeBlockWithCheckpoint === 'function') {
+          const result = await workbenchStore.applyCodeBlockWithCheckpoint(normalized.fullPath, code);
+          checkpointId = result.checkpointId;
+        } else {
+          await workbenchStore.saveFileContent(normalized.fullPath, code);
+        }
+
         workbenchStore.showWorkbench.set(true);
         workbenchStore.setSelectedFile(normalized.fullPath);
-        setApplyMessage({ type: 'success', text: `Saved to ${normalized.relativePath}` });
+        setApplyMessage({ type: 'success', text: `Saved to ${normalized.relativePath}`, checkpointId });
         setShowApply(false);
       } catch (error) {
         setApplyMessage({
@@ -199,6 +214,22 @@ export const CodeBlock = memo(
         });
       } finally {
         setSaving(false);
+      }
+    };
+
+    const handleUndoApply = async (checkpointId: string) => {
+      setRollingBack(true);
+
+      try {
+        await workbenchStore.rollbackToCheckpoint(checkpointId);
+        setApplyMessage({ type: 'success', text: 'Rolled back file change.' });
+      } catch (error) {
+        setApplyMessage({
+          type: 'error',
+          text: error instanceof Error ? error.message : 'Failed to roll back checkpoint.',
+        });
+      } finally {
+        setRollingBack(false);
       }
     };
 
@@ -295,13 +326,24 @@ export const CodeBlock = memo(
         {applyMessage && (
           <div
             className={classNames(
-              'mb-1.5 rounded-md border px-2.5 py-1 text-xs',
+              'mb-1.5 flex items-center justify-between gap-2 rounded-md border px-2.5 py-1 text-xs',
               applyMessage.type === 'success'
                 ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
                 : 'border-red-500/30 bg-red-500/10 text-red-300',
             )}
           >
-            {applyMessage.text}
+            <span>{applyMessage.text}</span>
+            {applyMessage.checkpointId && (
+              <button
+                type="button"
+                disabled={rollingBack}
+                onClick={() => void handleUndoApply(applyMessage.checkpointId!)}
+                className="inline-flex items-center gap-1 rounded border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-50 cursor-pointer"
+              >
+                <RotateCcw size={11} />
+                <span>{rollingBack ? 'Undoing...' : 'Undo'}</span>
+              </button>
+            )}
           </div>
         )}
 

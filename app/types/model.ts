@@ -3,6 +3,7 @@ import type { ModelInfo } from '~/lib/modules/llm/types';
 export const OLLAMA_CONTEXT_LENGTHS = [4096, 8192, 16384, 32768, 65536, 131072] as const;
 export type OllamaContextLength = number;
 export const DEFAULT_OLLAMA_NUM_CTX: OllamaContextLength = 4096;
+export type OllamaGpuProfile = 'auto' | 'small-gpu' | 'balanced' | 'high-vram';
 
 export type ProviderInfo = {
   staticModels: ModelInfo[];
@@ -31,6 +32,8 @@ export interface IProviderSetting {
   ollamaNumCtx?: OllamaContextLength;
   ollamaLocalSystemPrompt?: boolean;
   ollamaThink?: boolean;
+  ollamaContextTrimming?: boolean;
+  ollamaGpuProfile?: OllamaGpuProfile;
 }
 
 export type IProviderConfig = ProviderInfo & {

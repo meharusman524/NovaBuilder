@@ -1147,6 +1147,63 @@ describe('EnhancedStreamingMessageParser incremental isolation', () => {
 
     expect(callbacks.onActionClose).not.toHaveBeenCalled();
   });
+
+  it('recovers Qwen/Hermes JSON <tool_call>, bare <boltAction>, <file> tags, single quotes, and HTML/package.json fences', () => {
+    const callbacks = {
+      onArtifactOpen: vi.fn<ArtifactCallback>(),
+      onArtifactClose: vi.fn<ArtifactCallback>(),
+      onActionOpen: vi.fn<ActionCallback>(),
+      onActionClose: vi.fn<ActionCallback>(),
+    };
+
+    const parser = new EnhancedStreamingMessageParser({ callbacks });
+
+    const input = [
+      '<tool_call>{"name":"project_write_file","arguments":{"path":"src/Counter.tsx","content":"export const Counter = () => <div>0</div>;"}}</tool_call>',
+      "<boltAction type='file' path='src/theme.ts'>export const theme = \"dark\";</boltAction>",
+      '<file path="src/helper.ts">export const id = (v: string) => v;</file>',
+      '```json\n{\n  "name": "demo-app",\n  "scripts": { "dev": "vite" },\n  "dependencies": { "react": "^18.0.0" }\n}\n```',
+      '```html\n<!DOCTYPE html>\n<html><head><title>App</title></head><body><div id="root"></div></body></html>\n```',
+    ].join('\n\n');
+
+    parser.parse('msg-local-recovery', input, true);
+
+    const filePaths = callbacks.onActionClose.mock.calls.map(
+      ([data]) => (data.action as { filePath?: string }).filePath,
+    );
+
+    expect(filePaths).toEqual([
+      '/home/project/src/Counter.tsx',
+      'src/theme.ts',
+      '/src/helper.ts',
+      '/package.json',
+      '/index.html',
+    ]);
+  });
+
+  it('closes and applies truncated <boltArtifact> actions when isFinal is true', () => {
+    const callbacks = {
+      onArtifactOpen: vi.fn<ArtifactCallback>(),
+      onArtifactClose: vi.fn<ArtifactCallback>(),
+      onActionOpen: vi.fn<ActionCallback>(),
+      onActionClose: vi.fn<ActionCallback>(),
+    };
+
+    const parser = new EnhancedStreamingMessageParser({ callbacks });
+
+    parser.parse(
+      'msg-truncated',
+      '<boltArtifact id="a1" title="App"><boltAction type="file" filePath="src/App.tsx">\nexport default function App() { return <div>Hi</div>; }',
+      true,
+    );
+
+    expect(callbacks.onActionClose).toHaveBeenCalledOnce();
+    expect(callbacks.onActionClose.mock.calls[0][0].action).toMatchObject({
+      type: 'file',
+      filePath: 'src/App.tsx',
+      content: expect.stringContaining('export default function App()'),
+    });
+  });
 });
 
 function runTest(input: string | string[], outputOrExpectedResult: string | ExpectedResult) {

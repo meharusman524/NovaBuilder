@@ -4,6 +4,7 @@ import { createRequestHandler } from 'react-router';
 import { BoltRouterContext, type BoltCloudflare } from '../../../app/lib/cloudflare-context';
 import { DEFAULT_PORT, isDev } from './constants';
 import { storeCookies } from './cookie';
+import { resolveLoopbackIpv4Url } from './desktopRuntime';
 import { serveAsset, type loadServerBuild } from './serve';
 
 export function registerHttpProtocol(serverBuild: Awaited<ReturnType<typeof loadServerBuild>>) {
@@ -24,8 +25,11 @@ export function registerHttpProtocol(serverBuild: Awaited<ReturnType<typeof load
 
       // Forward requests to specific local server ports (e.g. Ollama 11434, LM Studio 1234)
       if (url.port !== `${DEFAULT_PORT}`) {
-        console.log('Forwarding request to local server:', req.url);
-        return await net.fetch(req, { bypassCustomProtocolHandlers: true });
+        const ipv4Url = resolveLoopbackIpv4Url(req.url);
+        const forwardedReq = ipv4Url !== req.url ? new Request(ipv4Url, req) : req;
+        console.log('Forwarding request to local server:', ipv4Url);
+
+        return await net.fetch(forwardedReq, { bypassCustomProtocolHandlers: true });
       }
 
       // Always try to serve asset first

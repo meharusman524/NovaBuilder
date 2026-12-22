@@ -306,6 +306,8 @@ export function createEmptyDraft(overrides?: Partial<BlogArticleDraft>): BlogArt
     audience: overrides?.audience || 'Founders, developers, and digital creators',
     keywords: overrides?.keywords || [],
     sections: overrides?.sections || [],
+    bloggerLayout: overrides?.bloggerLayout || 'standard',
+    templateId: overrides?.templateId,
     publishedToProject: overrides?.publishedToProject,
     publishedToBlogger: overrides?.publishedToBlogger,
     updatedAt: overrides?.updatedAt || new Date().toISOString(),

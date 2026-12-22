@@ -99,7 +99,9 @@ export default class OllamaProvider extends BaseProvider {
       stripEndpointSuffixes: true,
     });
 
-    baseUrl = baseUrl.replace(/\/+(?:api|v1)?\/?$/i, '');
+    baseUrl = baseUrl
+      .replace(/\/+(?:api|v1)?\/?$/i, '')
+      .replace(/^(https?:\/\/)(?:localhost|\[::1\]|::1)(?=(?::|\/|$))/i, '$1127.0.0.1');
     baseUrl = this.resolveDockerUrl(baseUrl, serverEnv);
 
     return baseUrl;

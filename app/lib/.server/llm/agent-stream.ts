@@ -618,21 +618,50 @@ function recoverMarkdownCodeBlocksAsToolCalls(
   };
 
   const boltActionRegex =
-    /<boltAction\b[^>]*type=["']file["'][^>]*filePath=["']([^"']+)["'][^>]*>([\s\S]*?)<\/boltAction>/gi;
+    /<boltAction\b[^>]*(?:type=["']file["'][^>]*filePath=["']([^"']+)["']|filePath=["']([^"']+)["'][^>]*type=["']file["'])[^>]*>([\s\S]*?)<\/boltAction>/gi;
 
   for (const match of text.matchAll(boltActionRegex)) {
-    pushWrite(match[1], match[2].replace(/^\r?\n/, ''));
+    const filePath = match[1] || match[2];
+    const body = match[3] || '';
+
+    if (filePath) {
+      pushWrite(filePath, body.replace(/^\r?\n/, ''));
+    }
   }
 
-  const boltDeleteRegex = /<boltAction\b[^>]*type=["']delete["'][^>]*filePath=["']([^"']+)["'][^>]*>/gi;
+  const boltDeleteRegex =
+    /<boltAction\b[^>]*(?:type=["']delete["'][^>]*filePath=["']([^"']+)["']|filePath=["']([^"']+)["'][^>]*type=["']delete["'])[^>]*>/gi;
 
   for (const match of text.matchAll(boltDeleteRegex)) {
-    pushDelete(match[1]);
+    const filePath = match[1] || match[2];
+
+    if (filePath) {
+      pushDelete(filePath);
+    }
   }
 
-  const headingRegex = /^#{1,6}\s+([A-Za-z0-9_.\-/]+\.[A-Za-z0-9]{1,10})\s*\n+```(?:[\w.+-]*)\n([\s\S]*?)```/gim;
+  const fenceInfoRegex =
+    /```[A-Za-z0-9_+-]*(?:[ \t]+(?:title|file|filename|path)=["']?([A-Za-z0-9_.\-/]+\.[A-Za-z0-9]{1,10})["']?|[ \t]*:[ \t]*([A-Za-z0-9_.\-/]+\.[A-Za-z0-9]{1,10}))[^\r\n]*\r?\n([\s\S]*?)```/gi;
+
+  for (const match of text.matchAll(fenceInfoRegex)) {
+    const filePath = match[1] || match[2];
+
+    if (filePath) {
+      pushWrite(filePath, match[3]);
+    }
+  }
+
+  const headingRegex =
+    /^#{1,6}\s+(?:(?:file|filename|filepath|path)\s*[:=-]\s*)?[`'"]*([A-Za-z0-9_.\-/]+\.[A-Za-z0-9]{1,10})[`'"]*\s*:?\s*\n+```(?:[\w.+-]*)\n([\s\S]*?)```/gim;
 
   for (const match of text.matchAll(headingRegex)) {
+    pushWrite(match[1], match[2]);
+  }
+
+  const commentPathRegex =
+    /```(?:[\w.+-]*)\r?\n(?:\/\/|#|<!--|\/\*)\s*(?:file|filename|filepath)\s*[:=]\s*([A-Za-z0-9_.\-/]+\.[A-Za-z0-9]{1,10})(?:\s*-->|\s*\*\/)?[^\r\n]*\r?\n([\s\S]*?)```/gi;
+
+  for (const match of text.matchAll(commentPathRegex)) {
     pushWrite(match[1], match[2]);
   }
 
@@ -647,7 +676,89 @@ function recoverMarkdownCodeBlocksAsToolCalls(
     pushWrite(match[1], match[2]);
   }
 
+  if (writes.length > 0) {
+    return writes;
+  }
+
+  const packageJsonMatch = text.match(
+    /```json\r?\n(\{[\s\S]*?"(?:name|scripts|dependencies|devDependencies)"[\s\S]*?\})\r?\n```/i,
+  );
+
+  if (packageJsonMatch?.[1]) {
+    pushWrite('package.json', packageJsonMatch[1]);
+  }
+
+  const htmlDocMatch = text.match(/```html?\r?\n(\s*(?:<!doctype\s+html|<html\b)[\s\S]*?<\/html>\s*)```/i);
+
+  if (htmlDocMatch?.[1]) {
+    pushWrite('index.html', htmlDocMatch[1]);
+  }
+
   return writes;
+}
+
+const WRITE_TOOL_ALIASES = new Set([
+  'write',
+  'write_file',
+  'writefile',
+  'create_file',
+  'createfile',
+  'update_file',
+  'save_file',
+  'edit_file',
+]);
+
+function normalizeRecoveredToolEntry(
+  rawEntry: Record<string, unknown>,
+  available: Set<string>,
+): { name: string; input: Record<string, unknown> } | null {
+  const rawName = rawEntry.name;
+
+  if (typeof rawName !== 'string') {
+    return null;
+  }
+
+  if (Object.keys(rawEntry).some((key) => key !== 'name' && key !== 'parameters' && key !== 'arguments')) {
+    return null;
+  }
+
+  let rawInput = rawEntry.parameters !== undefined ? rawEntry.parameters : rawEntry.arguments;
+
+  if (typeof rawInput === 'string') {
+    try {
+      rawInput = JSON.parse(rawInput);
+    } catch {
+      return null;
+    }
+  }
+
+  if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
+    return null;
+  }
+
+  const inputObj = rawInput as Record<string, unknown>;
+
+  if (available.has(rawName)) {
+    return { name: rawName, input: inputObj };
+  }
+
+  if (WRITE_TOOL_ALIASES.has(rawName.toLowerCase()) && available.has('project_write_file')) {
+    const filePath = inputObj.path ?? inputObj.filePath ?? inputObj.file_path;
+    const content = inputObj.content ?? inputObj.code ?? inputObj.body;
+
+    if (typeof filePath === 'string' && typeof content === 'string') {
+      const sanitized = sanitizeRecoveredFilePath(filePath);
+
+      if (sanitized) {
+        return {
+          name: 'project_write_file',
+          input: { path: sanitized, content },
+        };
+      }
+    }
+  }
+
+  return null;
 }
 
 /**
@@ -667,55 +778,75 @@ function recoverJsonToolCalls(
   tools: Parameters<Exclude<LanguageModel, string>['doStream']>[0]['tools'],
   choice: { type: 'required' } | { type: 'tool'; toolName: string },
 ): Array<{ name: string; input: Record<string, unknown> }> {
-  try {
-    const trimmed = text.trim().replace(/^```(?:json)?\s*\n([\s\S]*)\n```$/, '$1');
+  const available = new Set(tools?.filter((tool) => tool.type === 'function').map((tool) => tool.name));
 
-    let parsed: unknown = JSON.parse(trimmed);
+  const tryParseJsonCandidates = (rawJson: string): Array<{ name: string; input: Record<string, unknown> }> => {
+    try {
+      const cleaned = rawJson
+        .trim()
+        .replace(/^```(?:json)?\s*\n([\s\S]*)\n```$/, '$1')
+        .trim();
 
-    for (
-      let depth = 0;
-      depth < 2 && Array.isArray(parsed) && parsed.length === 1 && Array.isArray(parsed[0]);
-      depth++
-    ) {
-      parsed = parsed[0];
-    }
+      let parsed: unknown = JSON.parse(cleaned);
 
-    const candidates = Array.isArray(parsed) ? parsed : [parsed];
-    const available = new Set(tools?.filter((tool) => tool.type === 'function').map((tool) => tool.name));
+      for (
+        let depth = 0;
+        depth < 2 && Array.isArray(parsed) && parsed.length === 1 && Array.isArray(parsed[0]);
+        depth++
+      ) {
+        parsed = parsed[0];
+      }
 
-    if (!candidates.length || candidates.length > MAX_RECOVERED_CALLS) {
+      const candidates = Array.isArray(parsed) ? parsed : [parsed];
+
+      if (!candidates.length || candidates.length > MAX_RECOVERED_CALLS) {
+        return [];
+      }
+
+      const calls: Array<{ name: string; input: Record<string, unknown> }> = [];
+
+      for (const candidate of candidates) {
+        if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+          return [];
+        }
+
+        const recovered = normalizeRecoveredToolEntry(candidate as Record<string, unknown>, available);
+
+        if (!recovered) {
+          return [];
+        }
+
+        calls.push(recovered);
+      }
+
+      return choice.type === 'required' || calls.some((call) => call.name === choice.toolName) ? calls : [];
+    } catch {
       return [];
     }
+  };
 
-    const calls: Array<{ name: string; input: Record<string, unknown> }> = [];
+  const directCalls = tryParseJsonCandidates(text);
 
-    for (const candidate of candidates) {
-      if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
-        return [];
-      }
-
-      const entry = candidate as Record<string, unknown>;
-      const name = entry.name;
-      const input = entry.parameters;
-
-      if (
-        typeof name !== 'string' ||
-        !available.has(name) ||
-        !input ||
-        typeof input !== 'object' ||
-        Array.isArray(input) ||
-        Object.keys(entry).some((key) => key !== 'name' && key !== 'parameters')
-      ) {
-        return [];
-      }
-
-      calls.push({ name, input: input as Record<string, unknown> });
-    }
-
-    return choice.type === 'required' || calls.some((call) => call.name === choice.toolName) ? calls : [];
-  } catch {
-    return [];
+  if (directCalls.length > 0) {
+    return directCalls;
   }
+
+  const taggedCalls: Array<{ name: string; input: Record<string, unknown> }> = [];
+
+  const wrapperRegex =
+    /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>|<\|tool_call_start\|>\s*([\s\S]*?)\s*<\|tool_call_end\|>/gi;
+
+  for (const match of text.matchAll(wrapperRegex)) {
+    const inner = match[1] ?? match[2] ?? '';
+
+    for (const call of tryParseJsonCandidates(inner)) {
+      if (taggedCalls.length < MAX_RECOVERED_CALLS) {
+        taggedCalls.push(call);
+      }
+    }
+  }
+
+  return taggedCalls;
 }
 
 /** Each model attempt has its own deadline, so a timeout can be retried with a fresh signal. */

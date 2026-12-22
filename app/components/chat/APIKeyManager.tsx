@@ -1,8 +1,11 @@
+import { useStore } from '@nanostores/react';
 import Cookies from 'js-cookie';
-import React, { useState, useEffect, useCallback } from 'react';
+import { Check, CheckCircle2, KeyRound, Loader2, Pencil, RefreshCw, X, XCircle } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { IconButton } from '~/components/ui/IconButton';
 import { API_KEYS_UPDATED_EVENT, type ApiKeysUpdatedDetail } from '~/lib/api/apiKeys';
 import { setSecureCookie } from '~/lib/api/secure-cookies';
+import { checkProviderHealth, providerHealthStore } from '~/lib/services/providerHealthClient';
 import type { ProviderInfo } from '~/types/model';
 
 interface APIKeyManagerProps {
@@ -51,6 +54,9 @@ export const APIKeyManager: React.FC<APIKeyManagerProps> = ({ provider, apiKey, 
   const [isEditing, setIsEditing] = useState(false);
   const [tempKey, setTempKey] = useState(apiKey);
   const [isEnvKeySet, setIsEnvKeySet] = useState(false);
+  const healthMap = useStore(providerHealthStore);
+  const providerHealth = provider?.name ? healthMap[provider.name] : undefined;
+  const isChecking = providerHealth?.status === 'checking';
 
   // Reset states and load saved key when provider changes
   useEffect(() => {
@@ -86,13 +92,26 @@ export const APIKeyManager: React.FC<APIKeyManagerProps> = ({ provider, apiKey, 
     checkEnvApiKey();
   }, [checkEnvApiKey]);
 
+  const handleVerifyConnection = (overrideKey?: string) => {
+    if (!provider?.name) {
+      return;
+    }
+
+    void checkProviderHealth({
+      provider: provider.name,
+      apiKey: overrideKey !== undefined ? overrideKey : apiKey || undefined,
+    });
+  };
+
   const handleSave = () => {
+    const trimmedKey = tempKey.trim();
+
     // Save to parent state
-    setApiKey(tempKey);
+    setApiKey(trimmedKey);
 
     // Save to cookies and storage
     const currentKeys = getApiKeysFromCookies();
-    const newKeys = { ...currentKeys, [provider.name]: tempKey };
+    const newKeys = { ...currentKeys, [provider.name]: trimmedKey };
     setSecureCookie('apiKeys', JSON.stringify(newKeys));
 
     window.dispatchEvent(
@@ -102,36 +121,49 @@ export const APIKeyManager: React.FC<APIKeyManagerProps> = ({ provider, apiKey, 
     );
 
     setIsEditing(false);
+    handleVerifyConnection(trimmedKey);
   };
 
   return (
-    <div className="flex items-center justify-between py-3 px-1">
-      <div className="flex items-center gap-2 flex-1">
-        <div className="flex items-center gap-2">
-          <span className="text-sm font-medium text-bolt-elements-textSecondary">
-            {provider?.displayName || provider?.name} API Key:
-          </span>
-          {!isEditing && (
-            <div className="flex items-center gap-2">
-              {apiKey ? (
-                <>
-                  <div className="i-ph:check-circle-fill text-green-500 w-4 h-4" />
-                  <span className="text-xs text-green-500">Set via UI</span>
-                </>
-              ) : isEnvKeySet ? (
-                <>
-                  <div className="i-ph:check-circle-fill text-green-500 w-4 h-4" />
-                  <span className="text-xs text-green-500">Set via environment variable</span>
-                </>
-              ) : (
-                <>
-                  <div className="i-ph:x-circle-fill text-red-500 w-4 h-4" />
-                  <span className="text-xs text-red-500">Not Set (Please set via UI or ENV_VAR)</span>
-                </>
-              )}
-            </div>
-          )}
-        </div>
+    <div className="flex flex-wrap items-center justify-between gap-2 py-2.5 px-1">
+      <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
+        <span className="text-sm font-medium text-bolt-elements-textSecondary">
+          {provider?.displayName || provider?.name} API Key:
+        </span>
+        {!isEditing && (
+          <div className="flex items-center gap-2 flex-wrap">
+            {apiKey ? (
+              <>
+                <CheckCircle2 size={15} className="text-emerald-400 shrink-0" />
+                <span className="text-xs text-emerald-400">Set via UI</span>
+              </>
+            ) : isEnvKeySet ? (
+              <>
+                <CheckCircle2 size={15} className="text-emerald-400 shrink-0" />
+                <span className="text-xs text-emerald-400">Set via environment variable</span>
+              </>
+            ) : (
+              <>
+                <XCircle size={15} className="text-amber-400 shrink-0" />
+                <span className="text-xs text-amber-300">Not Set (Add key below or set ENV_VAR)</span>
+              </>
+            )}
+
+            {providerHealth?.status === 'connected' && (
+              <span className="text-[11px] rounded-md bg-emerald-500/15 border border-emerald-500/30 px-1.5 py-0.5 text-emerald-300">
+                Verified online
+              </span>
+            )}
+            {providerHealth?.status === 'error' && (
+              <span
+                className="text-[11px] rounded-md bg-rose-500/15 border border-rose-500/30 px-1.5 py-0.5 text-rose-300 max-w-[260px] truncate"
+                title={providerHealth.message}
+              >
+                {providerHealth.message}
+              </span>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="flex items-center gap-2 shrink-0">
@@ -142,44 +174,60 @@ export const APIKeyManager: React.FC<APIKeyManagerProps> = ({ provider, apiKey, 
               value={tempKey}
               placeholder="Enter API Key"
               onChange={(e) => setTempKey(e.target.value)}
-              className="w-[300px] px-3 py-1.5 text-sm rounded border border-bolt-elements-borderColor 
-                        bg-bolt-elements-prompt-background text-bolt-elements-textPrimary 
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleSave();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setIsEditing(false);
+                }
+              }}
+              className="w-[260px] sm:w-[300px] px-3 py-1.5 text-sm rounded border border-bolt-elements-borderColor
+                        bg-bolt-elements-prompt-background text-bolt-elements-textPrimary
                         focus:outline-none focus:ring-2 focus:ring-bolt-elements-focus"
             />
             <IconButton
               onClick={handleSave}
-              title="Save API Key"
+              title="Save and verify API key"
               className="bg-green-500/10 hover:bg-green-500/20 text-green-500"
             >
-              <div className="i-ph:check w-4 h-4" />
+              <Check size={16} />
             </IconButton>
             <IconButton
               onClick={() => setIsEditing(false)}
               title="Cancel"
               className="bg-red-500/10 hover:bg-red-500/20 text-red-500"
             >
-              <div className="i-ph:x w-4 h-4" />
+              <X size={16} />
             </IconButton>
           </div>
         ) : (
           <>
-            {
-              <IconButton
-                onClick={() => setIsEditing(true)}
-                title="Edit API Key"
-                className="bg-blue-500/10 hover:bg-blue-500/20 text-blue-500"
-              >
-                <div className="i-ph:pencil-simple w-4 h-4" />
-              </IconButton>
-            }
+            <IconButton
+              onClick={() => handleVerifyConnection()}
+              disabled={isChecking}
+              title="Verify API key connection"
+              className="bg-purple-500/10 hover:bg-purple-500/20 text-purple-300 flex items-center gap-1.5 px-2"
+            >
+              {isChecking ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
+              <span className="text-xs">{isChecking ? 'Checking...' : 'Verify'}</span>
+            </IconButton>
+            <IconButton
+              onClick={() => setIsEditing(true)}
+              title="Edit API Key"
+              className="bg-blue-500/10 hover:bg-blue-500/20 text-blue-400"
+            >
+              <Pencil size={15} />
+            </IconButton>
             {provider?.getApiKeyLink && !apiKey && (
               <IconButton
                 onClick={() => window.open(provider?.getApiKeyLink)}
                 title="Get API Key"
-                className="bg-purple-500/10 hover:bg-purple-500/20 text-purple-500 flex items-center gap-2"
+                className="bg-purple-500/10 hover:bg-purple-500/20 text-purple-400 flex items-center gap-1.5"
               >
                 <span className="text-xs whitespace-nowrap">{provider?.labelForGetApiKey || 'Get API Key'}</span>
-                <div className={`${provider?.icon || 'i-ph:key'} w-4 h-4`} />
+                <KeyRound size={14} />
               </IconButton>
             )}
           </>

@@ -123,7 +123,7 @@ export async function action({ request, context }: ActionFunctionArgs) {
 
     let usingSessionCookie = false;
 
-    if (!accessToken && !apiKey && sessionId) {
+    if (!accessToken && sessionId) {
       const originHeader = request.headers.get('Origin');
 
       if (!isAllowedBloggerOrigin(originHeader, env.appUrl)) {

@@ -1,8 +1,11 @@
 import { useStore } from '@nanostores/react';
 import { AnimatePresence, motion } from 'framer-motion';
+import { ShieldCheck } from 'lucide-react';
+import { atom } from 'nanostores';
 import { useState } from 'react';
 import { toast } from 'react-toastify';
-import { workbenchStore } from '~/lib/stores/workbench';
+import { getActionAlertSignature } from '~/lib/runtime/preview-error-detector';
+import { workbenchStore, type AutoInstallStatus } from '~/lib/stores/workbench';
 import type { ActionAlert } from '~/types/actions';
 import { classNames } from '~/utils/classNames';
 
@@ -12,20 +15,29 @@ interface Props {
   postMessage: (message: string) => void;
 }
 
+const FALLBACK_AUTO_ENABLED = atom(true);
+const FALLBACK_AUTO_INSTALL = atom<AutoInstallStatus>({ isInstalling: false });
+
 export default function ChatAlert({ alert, clearAlert, postMessage }: Props) {
   const { description, content, source } = alert;
   const autoHealState = useStore(workbenchStore.autoHealState);
+  const autoEnabled = useStore(workbenchStore.autoInstallAndHealEnabled ?? FALLBACK_AUTO_ENABLED);
+  const autoInstallStatus = useStore(workbenchStore.autoInstallStatus ?? FALLBACK_AUTO_INSTALL);
   const [isPreparingHeal, setIsPreparingHeal] = useState(false);
   const [isRollingBack, setIsRollingBack] = useState(false);
 
   const isPreview = source === 'preview';
   const title = isPreview ? 'Preview Error' : 'Terminal Error';
 
-  const message = isPreview
-    ? 'We encountered a runtime error while running the preview. Would you like NovaBuilder to analyze and auto-heal this issue?'
-    : 'We encountered an error while running terminal commands. Would you like NovaBuilder to analyze and auto-heal this issue?';
+  const message = autoInstallStatus.isInstalling
+    ? autoInstallStatus.reason || 'Installing missing dependencies automatically...'
+    : autoEnabled
+      ? 'Auto-Heal is enabled and will diagnose and repair this error automatically with a safety checkpoint.'
+      : isPreview
+        ? 'We encountered a runtime error while running the preview. Would you like NovaBuilder to analyze and auto-heal this issue?'
+        : 'We encountered an error while running terminal commands. Would you like NovaBuilder to analyze and auto-heal this issue?';
 
-  const signature = `${source ?? 'terminal'}:${alert.title}:${description}:${content.slice(0, 240)}`;
+  const signature = getActionAlertSignature(alert);
   const currentAttempts = autoHealState.lastErrorSignature === signature ? autoHealState.attempts : 0;
   const maxAttemptsReached = currentAttempts >= autoHealState.maxAttempts;
 
@@ -99,11 +111,26 @@ export default function ChatAlert({ alert, clearAlert, postMessage }: Props) {
               >
                 {title}
               </motion.h3>
-              {currentAttempts > 0 && (
-                <span className="rounded-lg bg-bolt-elements-background-depth-3 border border-bolt-elements-borderColor px-2 py-0.5 text-[11px] text-bolt-elements-textSecondary">
-                  Auto-Heal {currentAttempts}/{autoHealState.maxAttempts}
-                </span>
-              )}
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => workbenchStore.setAutoInstallAndHealEnabled?.(!autoEnabled)}
+                  className={classNames(
+                    'flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-medium transition-colors',
+                    autoEnabled
+                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-400'
+                      : 'border-bolt-elements-borderColor bg-bolt-elements-background-depth-3 text-bolt-elements-textSecondary',
+                  )}
+                >
+                  <ShieldCheck className="h-3 w-3" />
+                  <span>Auto: {autoEnabled ? 'On' : 'Off'}</span>
+                </button>
+                {currentAttempts > 0 && (
+                  <span className="rounded-lg bg-bolt-elements-background-depth-3 border border-bolt-elements-borderColor px-2 py-0.5 text-[11px] text-bolt-elements-textSecondary">
+                    Auto-Heal {currentAttempts}/{autoHealState.maxAttempts}
+                  </span>
+                )}
+              </div>
             </div>
             <motion.div
               initial={{ opacity: 0 }}
@@ -135,7 +162,9 @@ export default function ChatAlert({ alert, clearAlert, postMessage }: Props) {
               <div className={classNames('flex flex-wrap gap-2')}>
                 <button
                   onClick={() => void handleAutoHeal()}
-                  disabled={isPreparingHeal || autoHealState.isHealing || maxAttemptsReached}
+                  disabled={
+                    isPreparingHeal || autoHealState.isHealing || autoInstallStatus.isInstalling || maxAttemptsReached
+                  }
                   className={classNames(
                     `px-3 py-1.5 rounded-xl text-sm font-medium`,
                     'nova-gradient-btn',
@@ -144,7 +173,11 @@ export default function ChatAlert({ alert, clearAlert, postMessage }: Props) {
                   )}
                 >
                   <div className="i-ph:wrench-duotone"></div>
-                  {isPreparingHeal || autoHealState.isHealing ? 'Healing...' : 'Auto-Heal with AI'}
+                  {autoInstallStatus.isInstalling
+                    ? 'Installing...'
+                    : isPreparingHeal || autoHealState.isHealing
+                      ? 'Healing...'
+                      : 'Auto-Heal with AI'}
                 </button>
                 <button
                   onClick={() =>

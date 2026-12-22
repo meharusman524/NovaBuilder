@@ -17,6 +17,8 @@ import { OllamaModelSettings } from '~/components/chat/OllamaModelSettings';
 import { SpeechRecognitionButton } from '~/components/chat/SpeechRecognition';
 import { IconButton } from '~/components/ui/IconButton';
 import type { ElementInfo } from '~/components/workbench/Inspector';
+import { providerHealthStore } from '~/lib/services/providerHealthClient';
+import { getProviderReadinessState } from '~/lib/services/providerRecovery';
 import { isGitHubConnected } from '~/lib/stores/githubConnection';
 import { isGitLabConnected } from '~/lib/stores/gitlabConnection';
 import { useMCPStore, type ConnectorId } from '~/lib/stores/mcp';
@@ -99,6 +101,10 @@ export const ChatBox: React.FC<ChatBoxProps> = (props) => {
   const mcpToolsInitialized = useMCPStore((state) => state.isInitialized);
   const mcpSettings = useMCPStore((state) => state.settings);
   const attachedTerminalContexts = useStore(terminalContextAttachments);
+  const healthMap = useStore(providerHealthStore);
+
+  const readiness = getProviderReadinessState(props.provider?.name, healthMap, props.modelList, props.apiKeys);
+
   const setWebSearchEnabled = useMCPStore((state) => state.setWebSearchEnabled);
   const setConnectorEnabled = useMCPStore((state) => state.setConnectorEnabled);
   const serverTools = useMCPStore((state) => state.serverTools);
@@ -298,20 +304,27 @@ export const ChatBox: React.FC<ChatBoxProps> = (props) => {
               type="button"
               onClick={() => props.setIsModelSettingsCollapsed(!props.isModelSettingsCollapsed)}
               disabled={!props.providerList || props.providerList.length === 0}
-              title="Toggle Provider & Model Selector"
+              title={readiness.shortHint}
               style={{
                 backgroundColor: props.isModelSettingsCollapsed ? '#120f24' : 'rgba(124, 58, 237, 0.2)',
                 color: props.isModelSettingsCollapsed ? '#e2e8f0' : '#d8b4fe',
               }}
               className={classNames(
-                'flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium border transition-colors max-w-[230px] cursor-pointer',
-                props.isModelSettingsCollapsed
-                  ? 'border-white/[0.1] hover:border-purple-500/45'
-                  : 'border-purple-500/45',
+                'flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium border transition-colors max-w-[260px] cursor-pointer',
+                readiness.needsSetup
+                  ? 'border-amber-400/45 hover:border-amber-400/75'
+                  : props.isModelSettingsCollapsed
+                    ? 'border-white/[0.1] hover:border-purple-500/45'
+                    : 'border-purple-500/45',
               )}
             >
-              <span className="h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399] shrink-0" />
+              <span className={classNames('h-2 w-2 rounded-full shrink-0', readiness.dotClass)} />
               <span className="truncate">{props.model || 'Select model'}</span>
+              {readiness.needsSetup && props.isModelSettingsCollapsed && (
+                <span className="shrink-0 rounded-md bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                  Setup
+                </span>
+              )}
               <ChevronDown
                 size={12}
                 className={classNames('shrink-0 transition-transform', !props.isModelSettingsCollapsed && 'rotate-180')}

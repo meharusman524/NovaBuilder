@@ -5,6 +5,7 @@ import {
   createBloggerOAuthState,
   getBloggerEnv,
   getBloggerRedirectUri,
+  isBloggerHttpsRequest,
   readBloggerCookies,
 } from '~/lib/.server/blog/bloggerOAuth';
 
@@ -31,6 +32,7 @@ export async function loader({ request, context }: LoaderFunctionArgs) {
 
   const { configId } = readBloggerCookies(request);
   const { state, nonce } = createBloggerOAuthState(configId);
+  const isHttps = isBloggerHttpsRequest(env.appUrl, request);
 
   const params = new URLSearchParams({
     client_id: env.clientId,
@@ -47,7 +49,7 @@ export async function loader({ request, context }: LoaderFunctionArgs) {
     'Content-Type': 'application/json',
     'Cache-Control': 'no-store',
   });
-  headers.append('Set-Cookie', buildBloggerStateCookieHeader(nonce, 600));
+  headers.append('Set-Cookie', buildBloggerStateCookieHeader(nonce, 600, isHttps));
 
   return new Response(
     JSON.stringify({

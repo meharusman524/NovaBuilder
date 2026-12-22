@@ -207,11 +207,103 @@ function normalizeProjectFilePath(filePath: string): string | undefined {
   return `${WORK_DIR}/${normalized}`;
 }
 
+const XML_WRITE_FUNCTION_NAMES = new Set([
+  'file',
+  'write',
+  'write_file',
+  'writefile',
+  'create_file',
+  'createfile',
+  'update_file',
+  'updatefile',
+  'save_file',
+  'savefile',
+  'edit_file',
+  'editfile',
+  'project_write_file',
+]);
+
+function extractWriteFromJsonObject(entry: Record<string, unknown>): TextFileWrite | undefined {
+  const rawName = entry.name ?? entry.tool ?? entry.function;
+
+  if (typeof rawName === 'string' && !XML_WRITE_FUNCTION_NAMES.has(rawName.toLowerCase())) {
+    return undefined;
+  }
+
+  let rawArgs: unknown =
+    entry.arguments !== undefined
+      ? entry.arguments
+      : entry.parameters !== undefined
+        ? entry.parameters
+        : entry.input !== undefined
+          ? entry.input
+          : entry;
+
+  if (typeof rawArgs === 'string') {
+    try {
+      rawArgs = JSON.parse(rawArgs);
+    } catch {
+      return undefined;
+    }
+  }
+
+  if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) {
+    return undefined;
+  }
+
+  const args = rawArgs as Record<string, unknown>;
+  const filePath = args.filePath ?? args.file_path ?? args.path;
+  const content = args.body ?? args.content ?? args.code;
+
+  if (typeof filePath !== 'string' || typeof content !== 'string') {
+    return undefined;
+  }
+
+  const normalizedPath = normalizeProjectFilePath(filePath);
+
+  return normalizedPath ? { filePath: normalizedPath, content } : undefined;
+}
+
+function parseJsonToolCallBlock(callBlock: string): TextFileWrite[] {
+  const cleaned = callBlock
+    .trim()
+    .replace(/^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```$/i, '$1')
+    .trim();
+
+  if (!cleaned.startsWith('{') && !cleaned.startsWith('[')) {
+    return [];
+  }
+
+  try {
+    const parsed = JSON.parse(cleaned) as unknown;
+    const entries = Array.isArray(parsed) ? parsed : [parsed];
+    const writes: TextFileWrite[] = [];
+
+    for (const entry of entries) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        return [];
+      }
+
+      const write = extractWriteFromJsonObject(entry as Record<string, unknown>);
+
+      if (!write) {
+        return [];
+      }
+
+      writes.push(write);
+    }
+
+    return writes;
+  } catch {
+    return [];
+  }
+}
+
 function parseXmlFileCall(callBlock: string): TextFileWrite[] {
   const functionMatch = callBlock.match(/<function\s*=\s*([^>\s]+)\s*>/i);
 
   if (!functionMatch) {
-    return [];
+    return parseJsonToolCallBlock(callBlock);
   }
 
   const functionName = functionMatch[1].toLowerCase();
@@ -234,7 +326,7 @@ function parseXmlFileCall(callBlock: string): TextFileWrite[] {
     }
   }
 
-  if (!['file', 'write', 'write_file', 'writefile'].includes(functionName)) {
+  if (!XML_WRITE_FUNCTION_NAMES.has(functionName)) {
     return [];
   }
 

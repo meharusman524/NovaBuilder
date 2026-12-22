@@ -43,6 +43,7 @@ import {
 } from 'lucide-react';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
+import LlmErrorAlert from '~/components/chat/LLMApiAlert';
 import { LiveVoiceModal } from '~/components/chat/LiveVoiceModal';
 import { OllamaModelSettings } from '~/components/chat/OllamaModelSettings';
 import { APP_BLUEPRINTS, WEBSITE_TEMPLATES } from '~/components/templates/TemplatesModal';
@@ -55,13 +56,15 @@ import {
   openDatabase,
   type ChatHistoryEntry,
 } from '~/lib/persistence';
-import { providerHealthStore } from '~/lib/services/providerHealthClient';
+import { providerHealthStore, type ProviderHealthRecord } from '~/lib/services/providerHealthClient';
+import { getProviderReadinessState, type FallbackProviderOption } from '~/lib/services/providerRecovery';
 import { chatStore } from '~/lib/stores/chat';
 import { DEFAULT_AVATAR, profileStore } from '~/lib/stores/profile';
 import { requestCloseProject } from '~/lib/stores/projectExitGuard';
-import { LOCAL_PROVIDERS, providersStore, updateProviderSettings } from '~/lib/stores/settings';
+import { providersStore, updateProviderSettings } from '~/lib/stores/settings';
 import { initSidebarPreference, setSidebarOpen, sidebarOpenStore } from '~/lib/stores/sidebar';
 import { workbenchStore } from '~/lib/stores/workbench';
+import type { LlmErrorAlertType } from '~/types/actions';
 import type { ProviderInfo } from '~/types/model';
 import { PROVIDER_LIST } from '~/utils/constants';
 import { MAX_FILES, isBinaryFile, shouldIncludeFile } from '~/utils/fileUtils';
@@ -86,6 +89,13 @@ export interface UserHomeAppProps {
   setUploadedFiles?: (files: File[]) => void;
   imageDataList?: string[];
   setImageDataList?: (dataList: string[]) => void;
+  llmErrorAlert?: LlmErrorAlertType;
+  clearLlmErrorAlert?: () => void;
+  onRetryLlmRequest?: () => void;
+  canRetryLlmRequest?: boolean;
+  fallbackOption?: FallbackProviderOption | null;
+  onSwitchProviderAndModel?: (provider: ProviderInfo, model: string) => void;
+  onCheckProviderConnection?: (providerName: string) => Promise<ProviderHealthRecord | void>;
 }
 
 type ComposerTabName = 'Chat' | 'Build App' | 'Edit Project' | 'Ask Question' | 'Blog Article';
@@ -101,6 +111,7 @@ export default function UserHomeApp({
   setProvider,
   providerList,
   modelList = [],
+  apiKeys = {},
   isModelLoading,
   chatMode,
   setChatMode,
@@ -110,6 +121,13 @@ export default function UserHomeApp({
   setUploadedFiles,
   imageDataList = [],
   setImageDataList,
+  llmErrorAlert,
+  clearLlmErrorAlert,
+  onRetryLlmRequest,
+  canRetryLlmRequest = false,
+  fallbackOption,
+  onSwitchProviderAndModel,
+  onCheckProviderConnection,
 }: UserHomeAppProps) {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -585,27 +603,9 @@ export default function UserHomeApp({
 
   const getProviderDotClass = useCallback(
     (providerName: string) => {
-      const health = healthMap[providerName];
-
-      if (health?.status === 'connected') {
-        return 'bg-emerald-400';
-      }
-
-      if (health?.status === 'error') {
-        return 'bg-rose-400';
-      }
-
-      if (health?.status === 'checking') {
-        return 'bg-blue-400 animate-pulse';
-      }
-
-      if (LOCAL_PROVIDERS.includes(providerName) && modelList.some((m) => m.provider === providerName)) {
-        return 'bg-emerald-400';
-      }
-
-      return 'bg-gray-400';
+      return getProviderReadinessState(providerName, healthMap, modelList, apiKeys).dotClass;
     },
-    [healthMap, modelList],
+    [apiKeys, healthMap, modelList],
   );
 
   const filteredProviders = useMemo(() => {
@@ -727,7 +727,6 @@ export default function UserHomeApp({
   }, [hasMounted, healthMap, provider]);
 
   const statusProviderName = activeHealthEntry?.[0] || provider?.name || 'Ollama';
-  const statusHealth = activeHealthEntry?.[1];
 
   const isLocalProviderActive =
     statusProviderName === 'Ollama' ||
@@ -737,23 +736,16 @@ export default function UserHomeApp({
         (p) => (p.name === 'Ollama' || p.name === 'LMStudio') && p.settings?.enabled,
       ));
 
-  const statusDotClass =
-    statusHealth?.status === 'connected'
-      ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]'
-      : statusHealth?.status === 'error'
-        ? 'bg-amber-400 shadow-[0_0_8px_#fbbf24]'
-        : isLocalProviderActive
-          ? 'bg-purple-400 shadow-[0_0_8px_#a855f7]'
-          : 'bg-gray-400';
+  const headerReadiness = getProviderReadinessState(
+    statusProviderName,
+    hasMounted ? healthMap : {},
+    modelList,
+    apiKeys,
+  );
 
-  const statusLabel =
-    statusHealth?.status === 'connected'
-      ? `${statusProviderName} - Online`
-      : statusHealth?.status === 'checking'
-        ? `${statusProviderName} - Checking`
-        : statusHealth?.status === 'error'
-          ? `${statusProviderName} - Check Setup`
-          : `${statusProviderName} - Ready`;
+  const statusDotClass = headerReadiness.dotClass;
+
+  const statusLabel = `${statusProviderName} - ${headerReadiness.badgeLabel}`;
 
   const navItems = [
     {
@@ -1367,6 +1359,27 @@ export default function UserHomeApp({
 
             {/* 2. AI Prompt Box & Quick Action Buttons */}
             <section className="flex-1 flex flex-col justify-center min-h-0">
+              {llmErrorAlert && (
+                <div className="mb-3">
+                  <LlmErrorAlert
+                    alert={llmErrorAlert}
+                    clearAlert={() => clearLlmErrorAlert?.()}
+                    onOpenModelSettings={() =>
+                      document.dispatchEvent(
+                        new CustomEvent('open-models', {
+                          detail: { section: isLocalProviderActive ? 'local' : 'cloud' },
+                        }),
+                      )
+                    }
+                    onRetry={onRetryLlmRequest}
+                    canRetry={canRetryLlmRequest}
+                    fallbackOption={fallbackOption}
+                    onSwitchProvider={onSwitchProviderAndModel}
+                    onCheckConnection={onCheckProviderConnection}
+                    healthRecord={llmErrorAlert.provider ? healthMap[llmErrorAlert.provider] : undefined}
+                  />
+                </div>
+              )}
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
                   {tabs.map((tab) => {

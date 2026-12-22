@@ -291,6 +291,7 @@ export class BoltShell {
     command: string,
     abort?: () => void,
     abortSignal?: AbortSignal,
+    onOutputChunk?: (chunk: string) => void,
   ): Promise<ExecutionResult> {
     if (!this.process || !this.terminal) {
       return undefined;
@@ -321,7 +322,7 @@ export class BoltShell {
 
       this.terminal!.input(command.trim() + '\n');
 
-      const executionPromise = this.getCurrentExecutionResult();
+      const executionPromise = this.getCurrentExecutionResult(onOutputChunk);
       this.executionState.set({ sessionId, active: true, executionPrms: executionPromise, abort });
 
       /*
@@ -361,14 +362,14 @@ export class BoltShell {
     return resp;
   }
 
-  async getCurrentExecutionResult(): Promise<ExecutionResult> {
-    const { output, exitCode } = await this.waitTillOscCode('exit');
+  async getCurrentExecutionResult(onOutputChunk?: (chunk: string) => void): Promise<ExecutionResult> {
+    const { output, exitCode } = await this.waitTillOscCode('exit', onOutputChunk);
     return { output, exitCode };
   }
 
   onQRCodeDetected?: (qrCode: string) => void;
 
-  async waitTillOscCode(waitCode: string) {
+  async waitTillOscCode(waitCode: string, onOutputChunk?: (chunk: string) => void) {
     let fullOutput = '';
     let exitCode: number = 0;
 
@@ -406,6 +407,10 @@ export class BoltShell {
       }
 
       this.#outputBuffer += value || '';
+
+      if (value && onOutputChunk) {
+        onOutputChunk(value);
+      }
     }
 
     return { output: fullOutput, exitCode };

@@ -1,14 +1,17 @@
 import { useStore } from '@nanostores/react';
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { toast } from 'react-toastify';
 import type { ElementInfo } from './Inspector';
 import { InspectorPanel } from './InspectorPanel';
 import { PortDropdown } from './PortDropdown';
+import { PreviewErrorBanner } from './PreviewErrorBanner';
 import { ScreenshotSelector } from './ScreenshotSelector';
 import { ResizeHandle, usePreviewResize } from './preview-resize';
 import { openPreviewWindow, WINDOW_SIZES, type WindowSize } from './preview-window';
 import { usePreviewInspector } from './usePreviewInspector';
 import { IconButton } from '~/components/ui/IconButton';
 import { ExpoQrModal } from '~/components/workbench/ExpoQrModal';
+import { findAndApplyVisualEdits, type VisualEditApplyResult } from '~/lib/inspector/applyVisualEdits';
 import { resolveActivePreviewIndex } from '~/lib/stores/previews';
 import { expoUrlAtom } from '~/lib/stores/qrCodeStore';
 import { workbenchStore } from '~/lib/stores/workbench';
@@ -47,7 +50,10 @@ export const Preview = memo(({ selectedElement, setSelectedElement }: PreviewPro
   const [showDeviceFrame, setShowDeviceFrame] = useState(true);
   const [showDeviceFrameInPreview, setShowDeviceFrameInPreview] = useState(false);
   const expoUrl = useStore(expoUrlAtom);
+  const actionAlert = useStore(workbenchStore.actionAlert);
   const [isExpoQrModalOpen, setIsExpoQrModalOpen] = useState(false);
+  const lastIframeErrorAtRef = useRef(0);
+  const cleanLoadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const iframeKey = `${activePreview?.port ?? 'none'}:${activePreview?.refreshVersion ?? 0}:${reloadNonce}`;
 
@@ -134,15 +140,101 @@ export const Preview = memo(({ selectedElement, setSelectedElement }: PreviewPro
     [previews],
   );
 
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      if (!iframeRef.current?.contentWindow || event.source !== iframeRef.current.contentWindow) {
+        return;
+      }
+
+      const data = event.data;
+
+      if (!data || typeof data !== 'object') {
+        return;
+      }
+
+      if (data.type === 'PREVIEW_RUNTIME_ERROR' && data.error) {
+        lastIframeErrorAtRef.current = Date.now();
+
+        if (cleanLoadTimerRef.current) {
+          clearTimeout(cleanLoadTimerRef.current);
+          cleanLoadTimerRef.current = null;
+        }
+
+        workbenchStore.reportPreviewError({
+          ...data.error,
+          port: activePreview?.port,
+        });
+      } else if (data.type === 'PREVIEW_ERROR_CLEARED') {
+        workbenchStore.clearResolvedPreviewAlert();
+      }
+    };
+
+    window.addEventListener('message', handleMessage);
+
+    return () => {
+      window.removeEventListener('message', handleMessage);
+
+      if (cleanLoadTimerRef.current) {
+        clearTimeout(cleanLoadTimerRef.current);
+        cleanLoadTimerRef.current = null;
+      }
+    };
+  }, [activePreview?.port]);
+
   const handleIframeLoad = useCallback(() => {
+    const loadedAt = Date.now();
     setIsIframeLoading(false);
     setPreviewError(null);
+
+    if (cleanLoadTimerRef.current) {
+      clearTimeout(cleanLoadTimerRef.current);
+    }
+
+    cleanLoadTimerRef.current = setTimeout(() => {
+      cleanLoadTimerRef.current = null;
+
+      if (lastIframeErrorAtRef.current < loadedAt && workbenchStore.lastPreviewErrorTimestamp < loadedAt) {
+        workbenchStore.clearResolvedPreviewAlert();
+      }
+    }, 1200);
   }, []);
 
   const handleIframeError = useCallback(() => {
+    lastIframeErrorAtRef.current = Date.now();
+
+    if (cleanLoadTimerRef.current) {
+      clearTimeout(cleanLoadTimerRef.current);
+      cleanLoadTimerRef.current = null;
+    }
+
     setIsIframeLoading(false);
-    setPreviewError('Preview failed to load. Confirm the dev server is running and try refreshing.');
-  }, []);
+
+    const errorMessage = 'Preview failed to load. Confirm the dev server is running and try refreshing.';
+    setPreviewError(errorMessage);
+    workbenchStore.reportPreviewError({
+      kind: 'iframe-error',
+      title: 'Preview Load Error',
+      message: errorMessage,
+      url: iframeUrl,
+      port: activePreview?.port,
+    });
+  }, [activePreview?.port, iframeUrl]);
+
+  const handleFixUnavailableWithAi = useCallback(async () => {
+    const fallbackAlert = actionAlert ?? {
+      type: 'preview',
+      title: 'Preview Unavailable',
+      description: previewError || 'Preview failed to load.',
+      content: `Preview URL: ${iframeUrl || 'unknown'}\nPort: ${activePreview?.port ?? 'unknown'}\nError: ${previewError || 'Preview failed to load.'}`,
+      source: 'preview' as const,
+    };
+
+    const result = await workbenchStore.requestAiErrorFix(fallbackAlert);
+
+    if (!result.started && result.reason) {
+      toast.warning(result.reason);
+    }
+  }, [actionAlert, activePreview?.port, iframeUrl, previewError]);
 
   const toggleFullscreen = async () => {
     if (!isFullscreen && containerRef.current) {
@@ -251,6 +343,39 @@ export const Preview = memo(({ selectedElement, setSelectedElement }: PreviewPro
     closeInspectorPanel,
     toggleInspectorMode,
   } = usePreviewInspector(iframeRef, selectedElement, setSelectedElement);
+
+  const handlePreviewSourceEdits = useCallback((): VisualEditApplyResult | null => {
+    if (!selectedInspectorElement) {
+      return null;
+    }
+
+    return findAndApplyVisualEdits(workbenchStore.files.get(), selectedInspectorElement);
+  }, [selectedInspectorElement]);
+
+  const handleConfirmApplyToCode = useCallback(
+    async (result: VisualEditApplyResult) => {
+      if (!result.matched || !result.filePath || result.updatedContent === undefined) {
+        return;
+      }
+
+      const { relativePath } = await workbenchStore.applyCodeBlockWithCheckpoint(
+        result.filePath,
+        result.updatedContent,
+      );
+      closeInspectorPanel();
+      toast.success(`Saved visual edits to ${relativePath}`);
+    },
+    [closeInspectorPanel],
+  );
+
+  const handleAskAiToApply = useCallback(
+    (element: ElementInfo) => {
+      setSelectedElement?.(element);
+      workbenchStore.requestVisualEditWithAi(element);
+      closeInspectorPanel();
+    },
+    [closeInspectorPanel, setSelectedElement],
+  );
 
   return (
     <div ref={containerRef} className={`w-full h-full flex flex-col relative`}>
@@ -500,6 +625,8 @@ export const Preview = memo(({ selectedElement, setSelectedElement }: PreviewPro
         </div>
       </div>
 
+      {actionAlert && <PreviewErrorBanner alert={actionAlert} onReloadPreview={reloadPreview} />}
+
       <div className="flex-1 border-t border-bolt-elements-borderColor flex justify-center items-center overflow-auto">
         <div
           style={{
@@ -632,13 +759,22 @@ export const Preview = memo(({ selectedElement, setSelectedElement }: PreviewPro
                   <div className="max-w-sm space-y-3 rounded-xl border border-bolt-elements-borderColor bg-bolt-elements-background-depth-2 p-5 shadow-sm">
                     <p className="text-sm font-semibold text-bolt-elements-textPrimary">Preview unavailable</p>
                     <p className="text-xs text-bolt-elements-textSecondary">{previewError}</p>
-                    <button
-                      type="button"
-                      onClick={reloadPreview}
-                      className="rounded-lg bg-[#7C5CFF] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#6A4AE8]"
-                    >
-                      Retry Preview
-                    </button>
+                    <div className="flex items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleFixUnavailableWithAi()}
+                        className="nova-gradient-btn rounded-lg px-3 py-1.5 text-xs font-medium"
+                      >
+                        Fix with AI
+                      </button>
+                      <button
+                        type="button"
+                        onClick={reloadPreview}
+                        className="rounded-lg border border-bolt-elements-borderColor bg-bolt-elements-background-depth-3 px-3 py-1.5 text-xs font-medium text-bolt-elements-textPrimary hover:bg-bolt-elements-background-depth-1"
+                      >
+                        Retry Preview
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}
@@ -702,6 +838,9 @@ export const Preview = memo(({ selectedElement, setSelectedElement }: PreviewPro
         onReset={resetInspectorEdits}
         canUndo={canUndoInspectorEdit}
         onClose={closeInspectorPanel}
+        onPreviewSourceEdits={handlePreviewSourceEdits}
+        onConfirmApplyToCode={handleConfirmApplyToCode}
+        onAskAiToApply={handleAskAiToApply}
       />
     </div>
   );

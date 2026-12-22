@@ -1,4 +1,10 @@
 (function () {
+  if (window.__novaPreviewBridgeInstalled) {
+    return;
+  }
+
+  window.__novaPreviewBridgeInstalled = true;
+
   let isInspectorActive = false;
   let inspectorStyle = null;
   let currentHighlight = null;
@@ -7,6 +13,277 @@
   let selectedOriginalInlineStyles = {};
   let selectedOriginalInlinePriorities = {};
   let selectedOriginalInnerHTML = '';
+
+  const recentErrorTimestamps = new Map();
+  let isReportingError = false;
+  let overlayCurrentlyVisible = false;
+  let overlayCheckTimer = null;
+
+  function serializeErrorArg(arg) {
+    if (arg instanceof Error) {
+      return {
+        message: arg.message || arg.name || 'Error',
+        stack: arg.stack || '',
+      };
+    }
+
+    if (typeof arg === 'string') {
+      return { message: arg, stack: '' };
+    }
+
+    try {
+      return { message: JSON.stringify(arg), stack: '' };
+    } catch {
+      return { message: String(arg), stack: '' };
+    }
+  }
+
+  function emitPreviewError(payload) {
+    if (isReportingError || !window.parent || window.parent === window) {
+      return;
+    }
+
+    const message = String(payload.message || '').trim();
+
+    if (!message) {
+      return;
+    }
+
+    const signature = `${payload.kind || 'error'}:${message.slice(0, 200)}`;
+    const now = Date.now();
+    const lastSent = recentErrorTimestamps.get(signature) || 0;
+
+    if (now - lastSent < 1500) {
+      return;
+    }
+
+    recentErrorTimestamps.set(signature, now);
+
+    if (recentErrorTimestamps.size > 50) {
+      const oldestKey = recentErrorTimestamps.keys().next().value;
+      if (oldestKey) {
+        recentErrorTimestamps.delete(oldestKey);
+      }
+    }
+
+    isReportingError = true;
+
+    try {
+      window.parent.postMessage(
+        {
+          type: 'PREVIEW_RUNTIME_ERROR',
+          error: {
+            kind: payload.kind || 'uncaught-exception',
+            title: payload.title,
+            message,
+            stack: payload.stack ? String(payload.stack) : '',
+            filename: payload.filename ? String(payload.filename) : undefined,
+            lineno: typeof payload.lineno === 'number' ? payload.lineno : undefined,
+            colno: typeof payload.colno === 'number' ? payload.colno : undefined,
+            pathname: window.location?.pathname || '/',
+            search: window.location?.search || '',
+            hash: window.location?.hash || '',
+            url: window.location?.href || undefined,
+          },
+        },
+        '*',
+      );
+    } catch {
+      // Ignore cross-origin postMessage restrictions cleanly
+    } finally {
+      isReportingError = false;
+    }
+  }
+
+  function emitPreviewErrorCleared() {
+    if (!window.parent || window.parent === window) {
+      return;
+    }
+
+    try {
+      window.parent.postMessage({ type: 'PREVIEW_ERROR_CLEARED' }, '*');
+    } catch {
+      // Ignore postMessage failures
+    }
+  }
+
+  function extractOverlayDetails() {
+    const viteOverlay = document.querySelector('vite-error-overlay');
+
+    if (viteOverlay) {
+      const root = viteOverlay.shadowRoot || viteOverlay;
+      const messageBody = root.querySelector('.message-body, .message')?.textContent?.trim() || '';
+      const fileText = root.querySelector('.file')?.textContent?.trim() || '';
+      const frameText = root.querySelector('.frame')?.textContent?.trim() || '';
+      const stackText = root.querySelector('.stack')?.textContent?.trim() || '';
+      const fallbackText = (!messageBody && root.textContent ? root.textContent.trim() : '');
+      const message = messageBody || fallbackText || 'Vite failed to compile the application.';
+      const stackParts = [fileText, frameText, stackText].filter(Boolean);
+
+      return {
+        kind: 'vite-overlay',
+        title: 'Vite Build Error',
+        message,
+        stack: stackParts.join('\n\n'),
+        filename: fileText || undefined,
+      };
+    }
+
+    const webpackOverlay = document.querySelector('#webpack-dev-server-client-overlay');
+
+    if (webpackOverlay && webpackOverlay.textContent?.trim()) {
+      return {
+        kind: 'vite-overlay',
+        title: 'Bundler Build Error',
+        message: webpackOverlay.textContent.trim().split('\n')[0],
+        stack: webpackOverlay.textContent.trim(),
+      };
+    }
+
+    const nextOverlay = document.querySelector('nextjs-portal, [data-nextjs-dialog]');
+
+    if (nextOverlay) {
+      const root = nextOverlay.shadowRoot || nextOverlay;
+      const text = root.textContent?.trim() || '';
+
+      if (text) {
+        return {
+          kind: 'vite-overlay',
+          title: 'Next.js Runtime Error',
+          message: text.split('\n')[0],
+          stack: text,
+        };
+      }
+    }
+
+    return null;
+  }
+
+  function checkErrorOverlays() {
+    const details = extractOverlayDetails();
+
+    if (details) {
+      overlayCurrentlyVisible = true;
+      emitPreviewError(details);
+    } else if (overlayCurrentlyVisible) {
+      overlayCurrentlyVisible = false;
+      emitPreviewErrorCleared();
+    }
+  }
+
+  function scheduleOverlayCheck() {
+    if (overlayCheckTimer) {
+      clearTimeout(overlayCheckTimer);
+    }
+
+    overlayCheckTimer = setTimeout(() => {
+      overlayCheckTimer = null;
+      checkErrorOverlays();
+    }, 120);
+  }
+
+  window.addEventListener(
+    'error',
+    function (event) {
+      const target = event.target;
+
+      if (target && target !== window && target instanceof HTMLElement) {
+        const tag = target.tagName;
+
+        if (tag === 'SCRIPT' || tag === 'LINK') {
+          const failedUrl = target.getAttribute('src') || target.getAttribute('href') || '';
+
+          if (failedUrl) {
+            emitPreviewError({
+              kind: 'resource-error',
+              title: 'Asset Load Error',
+              message: `Failed to load ${tag.toLowerCase()} resource: ${failedUrl}`,
+              filename: failedUrl,
+            });
+          }
+        }
+
+        return;
+      }
+
+      const serialized = event.error ? serializeErrorArg(event.error) : { message: event.message || 'Uncaught runtime error', stack: '' };
+      emitPreviewError({
+        kind: 'uncaught-exception',
+        title: 'Uncaught Exception',
+        message: event.message || serialized.message,
+        stack: serialized.stack,
+        filename: event.filename,
+        lineno: event.lineno,
+        colno: event.colno,
+      });
+    },
+    true,
+  );
+
+  window.addEventListener('unhandledrejection', function (event) {
+    const reason = event.reason;
+    const serialized = serializeErrorArg(reason);
+    emitPreviewError({
+      kind: 'unhandled-rejection',
+      title: 'Unhandled Promise Rejection',
+      message: serialized.message || 'Unhandled promise rejection',
+      stack: serialized.stack,
+    });
+  });
+
+  if (typeof console !== 'undefined' && typeof console.error === 'function') {
+    const originalConsoleError = console.error.bind(console);
+    console.error = function () {
+      originalConsoleError.apply(console, arguments);
+
+      try {
+        const args = Array.prototype.slice.call(arguments);
+        const firstError = args.find((item) => item instanceof Error);
+        const serializedParts = args.map((item) => serializeErrorArg(item).message).filter(Boolean);
+        const joinedMessage = serializedParts.join(' ').trim();
+
+        if (!joinedMessage) {
+          return;
+        }
+
+        const looksActionable =
+          Boolean(firstError) ||
+          /(?:Uncaught|The above error occurred|TypeError|ReferenceError|SyntaxError|RangeError|Invalid hook call|Failed to |Cannot read properties|is not a function|is not defined|Error:)/i.test(
+            joinedMessage,
+          );
+
+        if (looksActionable) {
+          emitPreviewError({
+            kind: 'console-error',
+            title: 'Console Error',
+            message: joinedMessage,
+            stack: firstError?.stack || (joinedMessage.includes('\n') ? joinedMessage : ''),
+          });
+        }
+      } catch {
+        // Never interfere with application console.error calls
+      }
+    };
+  }
+
+  if (typeof MutationObserver !== 'undefined') {
+    const startOverlayObserver = function () {
+      if (!document.documentElement) {
+        return;
+      }
+
+      const observer = new MutationObserver(scheduleOverlayCheck);
+      observer.observe(document.documentElement, { childList: true, subtree: true });
+      scheduleOverlayCheck();
+    };
+
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', startOverlayObserver, { once: true });
+    } else {
+      startOverlayObserver();
+    }
+  }
+
 
   // Function to get relevant styles
   function getRelevantStyles(element) {
@@ -26,7 +303,12 @@
       'font-size',
       'font-family',
       'font-weight',
+      'line-height',
+      'letter-spacing',
       'text-align',
+      'opacity',
+      'box-shadow',
+      'gap',
       'flex-direction',
       'justify-content',
       'align-items',
@@ -140,10 +422,16 @@
           'background-color',
           'font-size',
           'font-weight',
+          'line-height',
+          'letter-spacing',
           'text-align',
           'padding',
           'margin',
+          'border',
           'border-radius',
+          'box-shadow',
+          'opacity',
+          'gap',
           'width',
           'height',
         ].map((property) => [property, element.style.getPropertyValue(property)]),
@@ -154,10 +442,16 @@
           'background-color',
           'font-size',
           'font-weight',
+          'line-height',
+          'letter-spacing',
           'text-align',
           'padding',
           'margin',
+          'border',
           'border-radius',
+          'box-shadow',
+          'opacity',
+          'gap',
           'width',
           'height',
         ].map((property) => [property, element.style.getPropertyPriority(property)]),

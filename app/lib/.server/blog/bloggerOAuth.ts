@@ -1,4 +1,7 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { parseCookies } from '~/lib/api/cookies';
 
 const STATE_TTL_MS = 10 * 60 * 1000;
@@ -42,20 +45,153 @@ export interface BloggerOAuthCustomConfigEntry {
   expiresAt: number;
 }
 
+interface PersistedBloggerOAuthStore {
+  customConfigs?: Record<string, BloggerOAuthCustomConfigEntry>;
+  sessions?: Record<string, BloggerOAuthSessionEntry>;
+}
+
 const globalStore = globalThis as typeof globalThis & {
   __bloggerOAuthPendingStates?: Map<string, PendingBloggerStateEntry>;
   __bloggerOAuthSessions?: Map<string, BloggerOAuthSessionEntry>;
   __bloggerOAuthCustomConfigs?: Map<string, BloggerOAuthCustomConfigEntry>;
+  __bloggerOAuthHydratedFromPath?: string;
 };
 
 const pendingStates = (globalStore.__bloggerOAuthPendingStates ??= new Map());
 const sessions = (globalStore.__bloggerOAuthSessions ??= new Map());
 const customConfigs = (globalStore.__bloggerOAuthCustomConfigs ??= new Map());
 
+function getStoreFilePath(): string | null {
+  if (typeof process === 'undefined') {
+    return null;
+  }
+
+  const explicitStorePath = process.env.NOVABUILDER_BLOGGER_OAUTH_STORE?.trim();
+
+  if (explicitStorePath) {
+    return explicitStorePath;
+  }
+
+  if (!process.versions?.node || process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST)) {
+    return null;
+  }
+
+  try {
+    return path.join(os.homedir(), '.novabuilder', 'blogger-oauth.json');
+  } catch {
+    return null;
+  }
+}
+
+function hydrateStoreFromDisk(): void {
+  const storePath = getStoreFilePath();
+
+  if (!storePath || globalStore.__bloggerOAuthHydratedFromPath === storePath) {
+    return;
+  }
+
+  globalStore.__bloggerOAuthHydratedFromPath = storePath;
+
+  try {
+    if (!fs.existsSync(storePath)) {
+      return;
+    }
+
+    const raw = fs.readFileSync(storePath, 'utf8');
+    const parsed = JSON.parse(raw) as PersistedBloggerOAuthStore | null;
+    const now = Date.now();
+
+    if (parsed?.customConfigs && typeof parsed.customConfigs === 'object') {
+      for (const [key, entry] of Object.entries(parsed.customConfigs)) {
+        if (
+          entry &&
+          typeof entry.clientId === 'string' &&
+          typeof entry.clientSecret === 'string' &&
+          typeof entry.expiresAt === 'number' &&
+          entry.expiresAt > now &&
+          !customConfigs.has(key)
+        ) {
+          customConfigs.set(key, entry);
+        }
+      }
+    }
+
+    if (parsed?.sessions && typeof parsed.sessions === 'object') {
+      for (const [key, entry] of Object.entries(parsed.sessions)) {
+        if (
+          entry &&
+          typeof entry.accessToken === 'string' &&
+          typeof entry.expiresAt === 'number' &&
+          typeof entry.sessionExpiresAt === 'number' &&
+          entry.sessionExpiresAt > now &&
+          !sessions.has(key)
+        ) {
+          sessions.set(key, entry);
+        }
+      }
+    }
+  } catch {
+    // Ignore unreadable or non-Node storage errors cleanly
+  }
+}
+
+function persistStoreToDisk(): void {
+  const storePath = getStoreFilePath();
+
+  if (!storePath) {
+    return;
+  }
+
+  try {
+    const now = Date.now();
+    const persistedConfigs: Record<string, BloggerOAuthCustomConfigEntry> = {};
+
+    for (const [key, entry] of customConfigs.entries()) {
+      if (entry.expiresAt > now) {
+        persistedConfigs[key] = entry;
+      }
+    }
+
+    const persistedSessions: Record<string, BloggerOAuthSessionEntry> = {};
+
+    for (const [key, entry] of sessions.entries()) {
+      if (entry.sessionExpiresAt > now) {
+        persistedSessions[key] = entry;
+      }
+    }
+
+    fs.mkdirSync(path.dirname(storePath), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      storePath,
+      JSON.stringify({ customConfigs: persistedConfigs, sessions: persistedSessions }, null, 2),
+      { encoding: 'utf8', mode: 0o600 },
+    );
+
+    try {
+      fs.chmodSync(storePath, 0o600);
+    } catch {
+      // chmod may be unsupported on some Windows filesystems
+    }
+
+    globalStore.__bloggerOAuthHydratedFromPath = storePath;
+  } catch {
+    // Ignore filesystem permission issues and fall back to memory store
+  }
+}
+
+export function resetBloggerOAuthCacheForTests(): void {
+  pendingStates.clear();
+  sessions.clear();
+  customConfigs.clear();
+  globalStore.__bloggerOAuthHydratedFromPath = undefined;
+}
+
 export function saveBloggerCustomConfig(
   configId: string,
   creds: { clientId: string; clientSecret: string; apiKey?: string },
 ): BloggerOAuthCustomConfigEntry {
+  hydrateStoreFromDisk();
+
   const now = Date.now();
 
   for (const [key, entry] of customConfigs.entries()) {
@@ -82,11 +218,14 @@ export function saveBloggerCustomConfig(
   };
 
   customConfigs.set(configId, entry);
+  persistStoreToDisk();
 
   return entry;
 }
 
 export function getBloggerCustomConfig(configId: string | undefined): BloggerOAuthCustomConfigEntry | null {
+  hydrateStoreFromDisk();
+
   if (!configId) {
     return null;
   }
@@ -99,6 +238,7 @@ export function getBloggerCustomConfig(configId: string | undefined): BloggerOAu
 
   if (entry.expiresAt <= Date.now()) {
     customConfigs.delete(configId);
+    persistStoreToDisk();
 
     return null;
   }
@@ -107,9 +247,60 @@ export function getBloggerCustomConfig(configId: string | undefined): BloggerOAu
 }
 
 export function deleteBloggerCustomConfig(configId: string | undefined): void {
-  if (configId) {
-    customConfigs.delete(configId);
+  hydrateStoreFromDisk();
+
+  if (configId && customConfigs.delete(configId)) {
+    persistStoreToDisk();
   }
+}
+
+function resolveRequestOrigin(request?: Request): string {
+  if (!request) {
+    return '';
+  }
+
+  const forwardedHostRaw = request.headers.get('x-forwarded-host') || request.headers.get('host') || '';
+  const forwardedHost = forwardedHostRaw.split(',')[0]?.trim();
+
+  if (forwardedHost && !/[/?#@\s]/.test(forwardedHost)) {
+    const forwardedProtoRaw = request.headers.get('x-forwarded-proto') || '';
+    const forwardedProto = forwardedProtoRaw.split(',')[0]?.trim().toLowerCase();
+
+    const scheme =
+      forwardedProto === 'https' || forwardedProto === 'http'
+        ? forwardedProto
+        : (() => {
+            try {
+              return new URL(request.url).protocol.replace(/:$/, '') || 'http';
+            } catch {
+              return 'http';
+            }
+          })();
+
+    return `${scheme}://${forwardedHost}`;
+  }
+
+  try {
+    const parsed = new URL(request.url);
+
+    if (parsed.origin && parsed.origin !== 'null') {
+      return parsed.origin;
+    }
+  } catch {
+    // Ignore invalid request URL
+  }
+
+  return '';
+}
+
+export function isBloggerHttpsRequest(appUrl: string, request?: Request): boolean {
+  if (appUrl.toLowerCase().startsWith('https://')) {
+    return true;
+  }
+
+  const forwardedProto = request?.headers.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
+
+  return forwardedProto === 'https';
 }
 
 export function getBloggerEnv(cloudflareEnv?: Record<string, unknown>, request?: Request, overrideConfigId?: string) {
@@ -155,7 +346,9 @@ export function getBloggerEnv(cloudflareEnv?: Record<string, unknown>, request?:
     (!envBloggerClientId || !envBloggerClientSecret) && customConfig?.clientId && customConfig?.clientSecret,
   );
 
-  const rawAppUrl = readVar('APP_URL') || readVar('VITE_PUBLIC_APP_URL') || 'http://localhost:3000';
+  const rawAppUrl =
+    readVar('APP_URL') || readVar('VITE_PUBLIC_APP_URL') || resolveRequestOrigin(request) || 'http://localhost:3000';
+
   const appUrl = rawAppUrl.replace(/\/+$/, '');
 
   return {
@@ -256,6 +449,8 @@ export function saveBloggerSession(
   sessionId: string,
   tokens: { accessToken: string; refreshToken?: string; expiresInSec?: number; configId?: string },
 ): BloggerOAuthSessionEntry {
+  hydrateStoreFromDisk();
+
   const now = Date.now();
 
   for (const [key, entry] of sessions.entries()) {
@@ -286,11 +481,14 @@ export function saveBloggerSession(
   };
 
   sessions.set(sessionId, entry);
+  persistStoreToDisk();
 
   return entry;
 }
 
 export function getBloggerSession(sessionId: string | undefined): BloggerOAuthSessionEntry | null {
+  hydrateStoreFromDisk();
+
   if (!sessionId) {
     return null;
   }
@@ -303,6 +501,7 @@ export function getBloggerSession(sessionId: string | undefined): BloggerOAuthSe
 
   if (entry.sessionExpiresAt <= Date.now()) {
     sessions.delete(sessionId);
+    persistStoreToDisk();
 
     return null;
   }
@@ -311,8 +510,10 @@ export function getBloggerSession(sessionId: string | undefined): BloggerOAuthSe
 }
 
 export function deleteBloggerSession(sessionId: string | undefined): void {
-  if (sessionId) {
-    sessions.delete(sessionId);
+  hydrateStoreFromDisk();
+
+  if (sessionId && sessions.delete(sessionId)) {
+    persistStoreToDisk();
   }
 }
 
@@ -326,16 +527,28 @@ export function readBloggerCookies(request: Request): { stateNonce?: string; ses
   };
 }
 
-export function buildBloggerStateCookieHeader(nonce: string, maxAgeSec = 600): string {
-  return `${BLOGGER_STATE_COOKIE_NAME}=${encodeURIComponent(nonce)}; Path=${BLOGGER_CALLBACK_PATH}; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None`;
+function formatBloggerCookieSecurity(isHttps: boolean): string {
+  return isHttps ? 'HttpOnly; Secure; SameSite=None' : 'HttpOnly; SameSite=Lax';
 }
 
-export function buildBloggerSessionCookieHeader(sessionId: string, maxAgeSec = 30 * 24 * 60 * 60): string {
-  return `${BLOGGER_SESSION_COOKIE_NAME}=${encodeURIComponent(sessionId)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None`;
+export function buildBloggerStateCookieHeader(nonce: string, maxAgeSec = 600, isHttps = true): string {
+  return `${BLOGGER_STATE_COOKIE_NAME}=${encodeURIComponent(nonce)}; Path=${BLOGGER_CALLBACK_PATH}; Max-Age=${maxAgeSec}; ${formatBloggerCookieSecurity(isHttps)}`;
 }
 
-export function buildBloggerConfigCookieHeader(configId: string, maxAgeSec = 30 * 24 * 60 * 60): string {
-  return `${BLOGGER_CONFIG_COOKIE_NAME}=${encodeURIComponent(configId)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None`;
+export function buildBloggerSessionCookieHeader(
+  sessionId: string,
+  maxAgeSec = 30 * 24 * 60 * 60,
+  isHttps = true,
+): string {
+  return `${BLOGGER_SESSION_COOKIE_NAME}=${encodeURIComponent(sessionId)}; Path=/; Max-Age=${maxAgeSec}; ${formatBloggerCookieSecurity(isHttps)}`;
+}
+
+export function buildBloggerConfigCookieHeader(
+  configId: string,
+  maxAgeSec = 30 * 24 * 60 * 60,
+  isHttps = true,
+): string {
+  return `${BLOGGER_CONFIG_COOKIE_NAME}=${encodeURIComponent(configId)}; Path=/; Max-Age=${maxAgeSec}; ${formatBloggerCookieSecurity(isHttps)}`;
 }
 
 export async function refreshBloggerAccessToken(
@@ -380,6 +593,7 @@ export async function refreshBloggerAccessToken(
   if (!response.ok || !payload.access_token) {
     if (payload.error === 'invalid_grant') {
       sessions.delete(sessionId);
+      persistStoreToDisk();
     }
 
     return null;
@@ -425,7 +639,9 @@ export async function getValidBloggerAccessToken(
   return { accessToken: entry.accessToken, session: entry };
 }
 
-export async function fetchAuthorizedBloggerBlogs(accessToken: string): Promise<BloggerBlogSummary[]> {
+export async function fetchAuthorizedBloggerBlogsWithStatus(
+  accessToken: string,
+): Promise<{ ok: boolean; status: number; blogs: BloggerBlogSummary[] }> {
   const response = await fetch('https://www.googleapis.com/blogger/v3/users/self/blogs', {
     headers: {
       Authorization: `Bearer ${accessToken}`,
@@ -434,21 +650,35 @@ export async function fetchAuthorizedBloggerBlogs(accessToken: string): Promise<
   });
 
   if (!response.ok) {
-    return [];
+    return {
+      ok: false,
+      status: response.status,
+      blogs: [],
+    };
   }
 
   const data = (await response.json().catch(() => ({}))) as {
     items?: Array<{ id?: string; name?: string; url?: string; description?: string }>;
   };
 
-  return (data.items || [])
-    .filter((item): item is { id: string; name?: string; url?: string; description?: string } => Boolean(item?.id))
-    .map((item) => ({
-      id: item.id,
-      name: item.name || `Blog ${item.id}`,
-      url: item.url || '',
-      description: item.description,
-    }));
+  return {
+    ok: true,
+    status: response.status,
+    blogs: (data.items || [])
+      .filter((item): item is { id: string; name?: string; url?: string; description?: string } => Boolean(item?.id))
+      .map((item) => ({
+        id: item.id,
+        name: item.name || `Blog ${item.id}`,
+        url: item.url || '',
+        description: item.description,
+      })),
+  };
+}
+
+export async function fetchAuthorizedBloggerBlogs(accessToken: string): Promise<BloggerBlogSummary[]> {
+  const result = await fetchAuthorizedBloggerBlogsWithStatus(accessToken);
+
+  return result.blogs;
 }
 
 export function renderBloggerOAuthCallbackHtml(success: boolean, errorMessage?: string): string {

@@ -1,7 +1,6 @@
 import { WebContainer } from '@webcontainer/api';
 import { createFallbackWebContainer } from './fallback';
 import { WORK_DIR_NAME } from '~/utils/constants';
-import { cleanStackTrace } from '~/utils/stacktrace';
 
 interface WebContainerContext {
   loaded: boolean;
@@ -52,18 +51,18 @@ async function initWebContainer(): Promise<WebContainer> {
 
   // Listen for preview errors
   instance.on('preview-message', (message) => {
-    console.log('WebContainer preview message:', message);
-
     // Handle both uncaught exceptions and unhandled promise rejections
     if (message.type === 'PREVIEW_UNCAUGHT_EXCEPTION' || message.type === 'PREVIEW_UNHANDLED_REJECTION') {
       const isPromise = message.type === 'PREVIEW_UNHANDLED_REJECTION';
-      const title = isPromise ? 'Unhandled Promise Rejection' : 'Uncaught Exception';
-      workbenchStore.actionAlert.set({
-        type: 'preview',
-        title,
-        description: 'message' in message ? message.message : 'Unknown error',
-        content: `Error occurred at ${message.pathname}${message.search}${message.hash}\nPort: ${message.port}\n\nStack trace:\n${cleanStackTrace(message.stack || '')}`,
-        source: 'preview',
+      workbenchStore.reportPreviewError({
+        kind: isPromise ? 'unhandled-rejection' : 'uncaught-exception',
+        title: isPromise ? 'Unhandled Promise Rejection' : 'Uncaught Exception',
+        message: 'message' in message ? String(message.message || 'Unknown error') : 'Unknown error',
+        stack: message.stack || '',
+        pathname: message.pathname,
+        search: message.search,
+        hash: message.hash,
+        port: message.port,
       });
     }
   });

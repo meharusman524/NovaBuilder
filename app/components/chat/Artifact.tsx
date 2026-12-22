@@ -1,10 +1,12 @@
 import { useStore } from '@nanostores/react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { map } from 'nanostores';
+import { RotateCcw } from 'lucide-react';
+import { atom, map } from 'nanostores';
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { toast } from 'react-toastify';
 import { CodeBlock } from './CodeBlock';
 import type { ActionState } from '~/lib/runtime/action-runner';
-import { workbenchStore } from '~/lib/stores/workbench';
+import { workbenchStore, type AiEditCheckpointSummary } from '~/lib/stores/workbench';
 import { classNames } from '~/utils/classNames';
 import { WORK_DIR } from '~/utils/constants';
 import { cubicEasingFn } from '~/utils/easings';
@@ -15,12 +17,16 @@ interface ArtifactProps {
 }
 
 const EMPTY_ACTIONS_STORE = map<Record<string, ActionState>>({});
+const EMPTY_CHECKPOINT_ATOM = atom<AiEditCheckpointSummary | undefined>(undefined);
+const FALSE_ATOM = atom<boolean>(false);
 
-export const Artifact = memo(({ artifactId }: ArtifactProps) => {
+export const Artifact = memo(({ messageId, artifactId }: ArtifactProps) => {
   const userToggledActions = useRef(false);
   const [showActions, setShowActions] = useState(false);
 
   const artifacts = useStore(workbenchStore.artifacts);
+  const lastAiEditCheckpoint = useStore(workbenchStore.lastAiEditCheckpoint ?? EMPTY_CHECKPOINT_ATOM);
+  const isRestoringCheckpoint = useStore(workbenchStore.isRestoringCheckpoint ?? FALSE_ATOM);
   const artifact = artifacts[artifactId];
 
   /*
@@ -95,6 +101,26 @@ export const Artifact = memo(({ artifactId }: ArtifactProps) => {
             : 'Initial files created'
           : 'Creating initial files';
 
+  const hasMatchingCheckpoint = Boolean(
+    lastAiEditCheckpoint &&
+    messageId &&
+    lastAiEditCheckpoint.messageId === messageId &&
+    actions.some((a) => a.type === 'file'),
+  );
+
+  const handleInstantRollback = async () => {
+    if (!lastAiEditCheckpoint || isRestoringCheckpoint) {
+      return;
+    }
+
+    try {
+      const { restoredCount, removedCount } = await workbenchStore.rollbackToCheckpoint(lastAiEditCheckpoint.id);
+      toast.success(`Rolled back AI edits (${restoredCount} restored, ${removedCount} removed)`);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Failed to roll back checkpoint');
+    }
+  };
+
   return (
     <>
       <div className="artifact border border-bolt-elements-borderColor flex flex-col overflow-hidden rounded-2xl w-full shadow-sm transition-border duration-150">
@@ -165,6 +191,23 @@ export const Artifact = memo(({ artifactId }: ArtifactProps) => {
             </motion.div>
           )}
         </AnimatePresence>
+        {hasMatchingCheckpoint && lastAiEditCheckpoint && (
+          <div className="flex items-center justify-between gap-2 border-t border-bolt-elements-artifacts-borderColor bg-bolt-elements-background-depth-2/90 px-4 py-2 text-xs">
+            <span className="truncate text-bolt-elements-textSecondary">
+              Checkpoint saved before applying {lastAiEditCheckpoint.filePaths.length || 1} file
+              {(lastAiEditCheckpoint.filePaths.length || 1) === 1 ? '' : 's'}
+            </span>
+            <button
+              type="button"
+              disabled={isRestoringCheckpoint}
+              onClick={() => void handleInstantRollback()}
+              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-bolt-elements-borderColor bg-bolt-elements-background-depth-1 px-2.5 py-1 text-[11px] font-medium text-bolt-elements-textPrimary hover:bg-bolt-elements-background-depth-3 disabled:opacity-50 cursor-pointer"
+            >
+              <RotateCcw size={12} />
+              <span>{isRestoringCheckpoint ? 'Rolling back...' : 'Rollback'}</span>
+            </button>
+          </div>
+        )}
       </div>
     </>
   );

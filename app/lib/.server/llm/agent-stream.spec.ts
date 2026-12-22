@@ -714,6 +714,56 @@ describe('agent provider recovery', () => {
     expect(deleteExecute).toHaveBeenCalledWith(expect.objectContaining({ path: 'src/legacy.ts' }), expect.any(Object));
   });
 
+  it('recovers <tool_call> JSON arguments aliases and attribute-reordered boltAction tags into project_write_file', async () => {
+    const writeExecute = vi.fn(async () => ({ written: true }));
+
+    const dumpedReply = [
+      '<tool_call>{"name":"write_file","arguments":{"path":"src/Widget.tsx","content":"export const Widget = () => null;"}}</tool_call>',
+      '<boltAction filePath="src/App.tsx" type="file">export default function App() { return null; }</boltAction>',
+    ].join('\n');
+
+    const model = new MockLanguageModelV4({
+      doStream: async () => ({
+        stream: new ReadableStream({
+          start(controller) {
+            controller.enqueue({ type: 'stream-start', warnings: [] });
+            controller.enqueue({ type: 'text-start', id: 'dump' });
+            controller.enqueue({ type: 'text-delta', id: 'dump', delta: dumpedReply });
+            controller.enqueue({ type: 'text-end', id: 'dump' });
+            finish(controller);
+          },
+        }),
+      }),
+    });
+
+    const result = await streamText({
+      model: withAgentToolCallRecovery(withAgentStreamDeadlines(model), vi.fn(), { recoverAutoTextTools: true }),
+      prompt: 'Create Widget component.',
+      toolChoice: 'auto',
+      tools: {
+        project_write_file: tool({
+          inputSchema: jsonSchema({
+            type: 'object',
+            properties: { path: { type: 'string' }, content: { type: 'string' } },
+            required: ['path', 'content'],
+          }),
+          execute: writeExecute,
+        }),
+      },
+      streamRetries: 0,
+    });
+
+    await collect(result);
+    expect(writeExecute).toHaveBeenCalledOnce();
+    expect(writeExecute).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: 'src/Widget.tsx',
+        content: 'export const Widget = () => null;',
+      }),
+      expect.any(Object),
+    );
+  });
+
   it('adapts maxOutputTokens, $schema metadata, and tool_choice on HTTP 400 rejections', async () => {
     const execute = vi.fn(async () => ({ written: true }));
 

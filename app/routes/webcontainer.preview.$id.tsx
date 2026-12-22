@@ -68,6 +68,41 @@ export default function WebContainerPreview() {
     return undefined;
   }, [previewId, handleRefresh]);
 
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      if (!iframeRef.current?.contentWindow || event.source !== iframeRef.current.contentWindow) {
+        return;
+      }
+
+      const data = event.data;
+
+      if (!data || typeof data !== 'object') {
+        return;
+      }
+
+      if (data.type === 'PREVIEW_RUNTIME_ERROR' && data.error) {
+        broadcastChannelRef.current?.postMessage({
+          type: 'preview-error',
+          previewId,
+          error: data.error,
+          timestamp: Date.now(),
+        });
+      } else if (data.type === 'PREVIEW_ERROR_CLEARED') {
+        broadcastChannelRef.current?.postMessage({
+          type: 'preview-error-cleared',
+          previewId,
+          timestamp: Date.now(),
+        });
+      }
+    };
+
+    window.addEventListener('message', handleMessage);
+
+    return () => {
+      window.removeEventListener('message', handleMessage);
+    };
+  }, [previewId]);
+
   return (
     <div className="w-full h-full">
       <iframe

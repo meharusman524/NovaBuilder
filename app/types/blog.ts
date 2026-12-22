@@ -8,6 +8,9 @@ export type BlogSectionKind = 'standard' | 'takeaways' | 'faq';
 
 export type BlogRewriteAction = 'expand' | 'shorten' | 'clarify' | 'seo' | 'custom';
 
+export type BloggerLayoutId =
+  'standard' | 'editorial-magazine' | 'tutorial-guide' | 'product-review' | 'comparison-brief' | 'newsletter-digest';
+
 export interface BlogSection {
   id: string;
   heading: string;
@@ -64,6 +67,8 @@ export interface BlogArticleDraft {
   topic: string;
   keywords: string[];
   sections: BlogSection[];
+  bloggerLayout?: BloggerLayoutId;
+  templateId?: string;
   publishedToProject?: BlogPublishedInfo;
   publishedToBlogger?: BlogBloggerPublishedInfo;
   updatedAt: string;

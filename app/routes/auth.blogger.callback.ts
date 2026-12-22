@@ -6,6 +6,7 @@ import {
   consumeBloggerOAuthStateDetails,
   getBloggerEnv,
   getBloggerRedirectUri,
+  isBloggerHttpsRequest,
   readBloggerCookies,
   renderBloggerOAuthCallbackHtml,
   saveBloggerSession,
@@ -21,7 +22,6 @@ export async function loader({ request, context }: LoaderFunctionArgs) {
   const state = url.searchParams.get('state') ?? undefined;
   const { stateNonce, configId: cookieConfigId } = readBloggerCookies(request);
 
-  const clearStateCookieHeader = buildBloggerStateCookieHeader('', 0);
   const stateResult = !oauthError && code ? consumeBloggerOAuthStateDetails(state, stateNonce) : { valid: false };
   const resolvedConfigId = stateResult.configId || cookieConfigId;
 
@@ -30,6 +30,10 @@ export async function loader({ request, context }: LoaderFunctionArgs) {
     request,
     resolvedConfigId,
   );
+
+  const isHttps = isBloggerHttpsRequest(env.appUrl, request);
+  const redirectUri = getBloggerRedirectUri(env.appUrl);
+  const clearStateCookieHeader = buildBloggerStateCookieHeader('', 0, isHttps);
 
   if (oauthError || !code || !stateResult.valid) {
     const headers = new Headers({
@@ -69,7 +73,7 @@ export async function loader({ request, context }: LoaderFunctionArgs) {
         client_id: env.clientId,
         client_secret: env.clientSecret,
         code,
-        redirect_uri: getBloggerRedirectUri(env.appUrl),
+        redirect_uri: redirectUri,
       }),
     });
 
@@ -82,6 +86,12 @@ export async function loader({ request, context }: LoaderFunctionArgs) {
     };
 
     if (!tokenResponse.ok || !tokenData.access_token) {
+      if (tokenData.error === 'redirect_uri_mismatch') {
+        throw new Error(
+          `Google rejected the redirect URI. Add "${redirectUri}" to Authorized Redirect URIs in Google Cloud Console.`,
+        );
+      }
+
       throw new Error(tokenData.error_description || tokenData.error || 'Google token exchange failed.');
     }
 
@@ -98,7 +108,7 @@ export async function loader({ request, context }: LoaderFunctionArgs) {
       'Cache-Control': 'no-store',
     });
     headers.append('Set-Cookie', clearStateCookieHeader);
-    headers.append('Set-Cookie', buildBloggerSessionCookieHeader(sessionId));
+    headers.append('Set-Cookie', buildBloggerSessionCookieHeader(sessionId, 30 * 24 * 60 * 60, isHttps));
 
     return new Response(renderBloggerOAuthCallbackHtml(true), { status: 200, headers });
   } catch (error) {

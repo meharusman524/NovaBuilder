@@ -1,6 +1,7 @@
 import type { WebContainer } from '@webcontainer/api';
 import { atom, map, type MapStore } from 'nanostores';
 import type { ActionCallbackData } from './message-parser';
+import { detectTerminalDevError } from './preview-error-detector';
 import { markWorkspaceUsed } from '~/lib/webcontainer/workspace-usage';
 import type { ActionAlert, BoltAction, DeployAlert, FileHistory, SupabaseAction, SupabaseAlert } from '~/types/actions';
 import { createScopedLogger } from '~/utils/logger';
@@ -331,15 +332,68 @@ export class ActionRunner {
       unreachable('Shell terminal not found');
     }
 
-    const resp = await shell.executeCommand(
-      this.runnerId.get(),
-      action.content,
-      () => {
-        logger.debug(`[${action.type}]:Aborting Action\n\n`, action);
-        action.abort();
-      },
-      action.abortSignal,
-    );
+    let recentOutput = '';
+    let detectTimer: ReturnType<typeof setTimeout> | undefined;
+    let lastAlertSignature: string | undefined;
+
+    const flushLiveErrorCheck = () => {
+      if (action.abortSignal.aborted) {
+        return;
+      }
+
+      if (/(?:\[vite\]\s*(?:hmr update|page reload)|ready in \d+\s*ms)/i.test(recentOutput.slice(-400))) {
+        lastAlertSignature = undefined;
+      }
+
+      const detected = detectTerminalDevError(recentOutput);
+
+      if (detected && detected.signature !== lastAlertSignature) {
+        lastAlertSignature = detected.signature;
+        this.onAlert?.({
+          type: detected.type,
+          title: detected.title,
+          description: detected.description,
+          content: detected.content,
+          source: detected.source,
+        });
+      }
+    };
+
+    let resp: Awaited<ReturnType<typeof shell.executeCommand>>;
+
+    try {
+      resp = await shell.executeCommand(
+        this.runnerId.get(),
+        action.content,
+        () => {
+          logger.debug(`[${action.type}]:Aborting Action\n\n`, action);
+          action.abort();
+        },
+        action.abortSignal,
+        (chunk) => {
+          recentOutput = `${recentOutput}${chunk}`;
+
+          if (recentOutput.length > 8000) {
+            recentOutput = recentOutput.slice(-6000);
+          }
+
+          if (detectTimer) {
+            clearTimeout(detectTimer);
+          }
+
+          detectTimer = setTimeout(() => {
+            detectTimer = undefined;
+            flushLiveErrorCheck();
+          }, 300);
+        },
+      );
+    } finally {
+      if (detectTimer) {
+        clearTimeout(detectTimer);
+        detectTimer = undefined;
+      }
+    }
+
     logger.debug(`${action.type} Shell Response: [exit code:${resp?.exitCode}]`);
 
     if (resp?.exitCode != 0) {

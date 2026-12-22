@@ -36,6 +36,8 @@ import {
   probeLocalProviderModels,
 } from '~/lib/modules/llm/local-discovery';
 import type { ModelInfo } from '~/lib/modules/llm/types';
+import { providerHealthStore, type ProviderHealthRecord } from '~/lib/services/providerHealthClient';
+import { findReadyFallbackProvider } from '~/lib/services/providerRecovery';
 import { expoUrlAtom } from '~/lib/stores/qrCodeStore';
 import { providersStore } from '~/lib/stores/settings';
 import { sidebarOpenStore } from '~/lib/stores/sidebar';
@@ -102,6 +104,10 @@ interface BaseChatProps {
   _clearDeployAlert?: () => void;
   llmErrorAlert?: LlmErrorAlertType;
   clearLlmErrorAlert?: () => void;
+  onRetryLlmRequest?: () => void;
+  canRetryLlmRequest?: boolean;
+  onSwitchProviderAndModel?: (provider: ProviderInfo, model: string) => void;
+  onCheckProviderConnection?: (providerName: string) => Promise<ProviderHealthRecord | void>;
   progressAnnotations?: ProgressAnnotation[];
   chatMode?: 'discuss' | 'build';
   setChatMode?: (mode: 'discuss' | 'build') => void;
@@ -152,6 +158,10 @@ export const BaseChat = React.forwardRef<HTMLDivElement, BaseChatProps>(
       _clearDeployAlert,
       llmErrorAlert,
       clearLlmErrorAlert,
+      onRetryLlmRequest,
+      canRetryLlmRequest = false,
+      onSwitchProviderAndModel,
+      onCheckProviderConnection,
       progressAnnotations: incomingProgressAnnotations,
       chatMode,
       setChatMode,
@@ -177,6 +187,7 @@ export const BaseChat = React.forwardRef<HTMLDivElement, BaseChatProps>(
     const [isModelLoading, setIsModelLoading] = useState<string | undefined>('all');
 
     const expoUrl = useStore(expoUrlAtom);
+    const healthMap = useStore(providerHealthStore);
     const showWorkbench = useStore(workbenchStore.showWorkbench);
     const isSidebarRailOpen = useStore(sidebarOpenStore);
     const workbenchHasContent = useStore(hasWorkbenchContent);
@@ -184,6 +195,15 @@ export const BaseChat = React.forwardRef<HTMLDivElement, BaseChatProps>(
     const shouldLoadWorkbench = !isSavedChat || requestedWorkbench || workbenchHasContent || !showChat;
     const [qrModalOpen, setQrModalOpen] = useState(false);
     const { component: Transcript, failed: transcriptError } = useStore(transcriptModule);
+    const resolvedProviderList = providerList || (PROVIDER_LIST as ProviderInfo[]);
+
+    const fallbackProviderOption = findReadyFallbackProvider({
+      providerList: resolvedProviderList,
+      currentProviderName: llmErrorAlert?.provider || provider?.name,
+      healthMap,
+      apiKeys,
+      modelList,
+    });
 
     useEffect(() => {
       const handleOpenTerminal = () => {
@@ -554,7 +574,7 @@ export const BaseChat = React.forwardRef<HTMLDivElement, BaseChatProps>(
                 setModel={setModel}
                 provider={provider}
                 setProvider={setProvider}
-                providerList={providerList || (PROVIDER_LIST as ProviderInfo[])}
+                providerList={resolvedProviderList}
                 modelList={modelList}
                 apiKeys={apiKeys}
                 isModelLoading={isModelLoading}
@@ -567,6 +587,13 @@ export const BaseChat = React.forwardRef<HTMLDivElement, BaseChatProps>(
                 setUploadedFiles={setUploadedFiles}
                 imageDataList={imageDataList}
                 setImageDataList={setImageDataList}
+                llmErrorAlert={llmErrorAlert}
+                clearLlmErrorAlert={clearLlmErrorAlert}
+                onRetryLlmRequest={onRetryLlmRequest}
+                canRetryLlmRequest={canRetryLlmRequest}
+                fallbackOption={fallbackProviderOption}
+                onSwitchProviderAndModel={onSwitchProviderAndModel}
+                onCheckProviderConnection={onCheckProviderConnection}
               />
             ) : (
               <>
@@ -636,7 +663,17 @@ export const BaseChat = React.forwardRef<HTMLDivElement, BaseChatProps>(
                         />
                       )}
                       {llmErrorAlert && (
-                        <LlmErrorAlert alert={llmErrorAlert} clearAlert={() => clearLlmErrorAlert?.()} />
+                        <LlmErrorAlert
+                          alert={llmErrorAlert}
+                          clearAlert={() => clearLlmErrorAlert?.()}
+                          onOpenModelSettings={() => setIsModelSettingsCollapsed(false)}
+                          onRetry={onRetryLlmRequest}
+                          canRetry={canRetryLlmRequest}
+                          fallbackOption={fallbackProviderOption}
+                          onSwitchProvider={onSwitchProviderAndModel}
+                          onCheckConnection={onCheckProviderConnection}
+                          healthRecord={llmErrorAlert.provider ? healthMap[llmErrorAlert.provider] : undefined}
+                        />
                       )}
                     </div>
                     {chatMode === 'build' && <ToolApprovalTray messages={messages} addToolOutput={addToolOutput} />}

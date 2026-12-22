@@ -4,6 +4,7 @@ import {
   deleteBloggerSession,
   getBloggerEnv,
   isAllowedBloggerOrigin,
+  isBloggerHttpsRequest,
   readBloggerCookies,
 } from '~/lib/.server/blog/bloggerOAuth';
 
@@ -19,6 +20,7 @@ export async function action({ request, context }: ActionFunctionArgs) {
     return Response.json({ error: 'Forbidden origin' }, { status: 403 });
   }
 
+  const isHttps = isBloggerHttpsRequest(env.appUrl, request);
   const { sessionId } = readBloggerCookies(request);
   deleteBloggerSession(sessionId);
 
@@ -26,7 +28,7 @@ export async function action({ request, context }: ActionFunctionArgs) {
     'Content-Type': 'application/json',
     'Cache-Control': 'no-store',
   });
-  headers.append('Set-Cookie', buildBloggerSessionCookieHeader('', 0));
+  headers.append('Set-Cookie', buildBloggerSessionCookieHeader('', 0, isHttps));
 
   return new Response(JSON.stringify({ ok: true }), { status: 200, headers });
 }

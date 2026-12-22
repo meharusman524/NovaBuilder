@@ -351,7 +351,7 @@ export class StreamingMessageParser {
         (actionAttributes as SupabaseAction).filePath = filePath;
       }
     } else if (actionType === 'file') {
-      const filePath = extractAttribute(actionTag, 'filePath') as string;
+      const filePath = (extractAttribute(actionTag, 'filePath') ?? extractAttribute(actionTag, 'path')) as string;
 
       if (!filePath) {
         /*
@@ -374,8 +374,8 @@ export class StreamingMessageParser {
 }
 
 function extractAttribute(tag: string, attributeName: string): string | undefined {
-  const match = tag.match(new RegExp(`${attributeName}="([^"]*)"`, 'i'));
-  return match ? match[1] : undefined;
+  const match = tag.match(new RegExp(`\\b${attributeName}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i'));
+  return match ? (match[1] ?? match[2]) : undefined;
 }
 
 const createArtifactElement: ElementFactory = (props) => {

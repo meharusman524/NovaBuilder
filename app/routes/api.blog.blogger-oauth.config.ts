@@ -10,6 +10,7 @@ import {
   getBloggerEnv,
   getBloggerRedirectUri,
   isAllowedBloggerOrigin,
+  isBloggerHttpsRequest,
   readBloggerCookies,
   saveBloggerCustomConfig,
 } from '~/lib/.server/blog/bloggerOAuth';
@@ -27,27 +28,28 @@ export async function action({ request, context }: ActionFunctionArgs) {
   }
 
   const cfEnv = context?.cloudflare?.env as unknown as Record<string, unknown> | undefined;
-  const baseEnv = getBloggerEnv(cfEnv);
+  const baseEnv = getBloggerEnv(cfEnv, request);
   const originHeader = request.headers.get('Origin');
 
   if (!isAllowedBloggerOrigin(originHeader, baseEnv.appUrl)) {
     return Response.json({ error: 'Forbidden origin' }, { status: 403 });
   }
 
+  const isHttps = isBloggerHttpsRequest(baseEnv.appUrl, request);
   const { configId, sessionId } = readBloggerCookies(request);
 
   if (request.method === 'DELETE') {
     deleteBloggerCustomConfig(configId);
     deleteBloggerSession(sessionId);
 
-    const nextEnv = getBloggerEnv(cfEnv);
+    const nextEnv = getBloggerEnv(cfEnv, request);
 
     const headers = new Headers({
       'Content-Type': 'application/json',
       'Cache-Control': 'no-store',
     });
-    headers.append('Set-Cookie', buildBloggerConfigCookieHeader('', 0));
-    headers.append('Set-Cookie', buildBloggerSessionCookieHeader('', 0));
+    headers.append('Set-Cookie', buildBloggerConfigCookieHeader('', 0, isHttps));
+    headers.append('Set-Cookie', buildBloggerSessionCookieHeader('', 0, isHttps));
 
     return new Response(
       JSON.stringify({
@@ -68,14 +70,14 @@ export async function action({ request, context }: ActionFunctionArgs) {
       deleteBloggerCustomConfig(configId);
       deleteBloggerSession(sessionId);
 
-      const nextEnv = getBloggerEnv(cfEnv);
+      const nextEnv = getBloggerEnv(cfEnv, request);
 
       const headers = new Headers({
         'Content-Type': 'application/json',
         'Cache-Control': 'no-store',
       });
-      headers.append('Set-Cookie', buildBloggerConfigCookieHeader('', 0));
-      headers.append('Set-Cookie', buildBloggerSessionCookieHeader('', 0));
+      headers.append('Set-Cookie', buildBloggerConfigCookieHeader('', 0, isHttps));
+      headers.append('Set-Cookie', buildBloggerSessionCookieHeader('', 0, isHttps));
 
       return new Response(
         JSON.stringify({
@@ -115,14 +117,14 @@ export async function action({ request, context }: ActionFunctionArgs) {
     // Clear stale OAuth session tokens if client credentials changed
     deleteBloggerSession(sessionId);
 
-    const updatedEnv = getBloggerEnv(cfEnv, undefined, nextConfigId);
+    const updatedEnv = getBloggerEnv(cfEnv, request, nextConfigId);
 
     const headers = new Headers({
       'Content-Type': 'application/json',
       'Cache-Control': 'no-store',
     });
-    headers.append('Set-Cookie', buildBloggerConfigCookieHeader(nextConfigId));
-    headers.append('Set-Cookie', buildBloggerSessionCookieHeader('', 0));
+    headers.append('Set-Cookie', buildBloggerConfigCookieHeader(nextConfigId, 30 * 24 * 60 * 60, isHttps));
+    headers.append('Set-Cookie', buildBloggerSessionCookieHeader('', 0, isHttps));
 
     return new Response(
       JSON.stringify({

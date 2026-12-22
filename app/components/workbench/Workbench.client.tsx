@@ -3,10 +3,12 @@ import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import * as Popover from '@radix-ui/react-popover';
 import { diffLines, type Change } from 'diff';
 import { motion, type HTMLMotionProps, type Variants } from 'framer-motion';
+import { RotateCcw } from 'lucide-react';
 import { memo, useCallback, useEffect, useState, useMemo, useRef, lazy, Suspense } from 'react';
 import type { JSX } from 'react';
 import { Group, Panel, Separator } from 'react-resizable-panels';
 import { toast } from 'react-toastify';
+import { CheckpointsPopover } from './CheckpointsPopover';
 import { EditorPanel } from './EditorPanel';
 import type { ElementInfo } from './Inspector';
 import { DEFAULT_TERMINAL_SIZE, TerminalTabs } from './terminal/TerminalTabs';
@@ -315,8 +317,23 @@ export const Workbench = memo(
     const selectedView = useStore(workbenchStore.currentView);
     const showTerminal = useStore(workbenchStore.showTerminal);
     const userSelectedView = useStore(workbenchStore.userSelectedView);
+    const lastAiEditCheckpoint = useStore(workbenchStore.lastAiEditCheckpoint);
+    const isRestoringCheckpoint = useStore(workbenchStore.isRestoringCheckpoint);
     const { showChat } = useStore(chatStore);
     const canHideChat = showWorkbench || !showChat;
+
+    const handleRollbackLastAiEdit = useCallback(async () => {
+      if (!lastAiEditCheckpoint || isRestoringCheckpoint) {
+        return;
+      }
+
+      try {
+        const { restoredCount, removedCount } = await workbenchStore.rollbackToCheckpoint(lastAiEditCheckpoint.id);
+        toast.success(`Rolled back AI edits (${restoredCount} restored, ${removedCount} removed)`);
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : 'Failed to roll back AI edits');
+      }
+    }, [lastAiEditCheckpoint, isRestoringCheckpoint]);
 
     const isSmallViewport = useViewport(1024);
     const streaming = useStore(streamingState);
@@ -540,6 +557,21 @@ export const Workbench = memo(
                   {selectedView === 'diff' && (
                     <FileModifiedDropdown fileHistory={fileHistory} onSelectFile={handleSelectFile} />
                   )}
+                  <div className="flex items-center gap-1.5">
+                    {lastAiEditCheckpoint && (
+                      <button
+                        type="button"
+                        disabled={isRestoringCheckpoint || streaming}
+                        onClick={() => void handleRollbackLastAiEdit()}
+                        title={`Roll back last AI edits (${lastAiEditCheckpoint.filePaths.length || 1} files)`}
+                        className="flex items-center gap-1.5 rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-500/20 disabled:opacity-50 cursor-pointer"
+                      >
+                        <RotateCcw size={13} />
+                        <span>{isRestoringCheckpoint ? 'Undoing...' : 'Undo AI'}</span>
+                      </button>
+                    )}
+                    <CheckpointsPopover />
+                  </div>
                   <IconButton
                     icon="i-ph:x-circle"
                     className="-mr-1"

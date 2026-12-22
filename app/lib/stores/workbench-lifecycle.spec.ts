@@ -15,6 +15,9 @@ vi.mock('./files', () => ({
   FilesStore: class {
     files = map({});
     getFile = vi.fn(() => ({}));
+    createFile = vi.fn(async () => true);
+    saveFile = vi.fn(async () => true);
+    resetFileModifications = vi.fn();
     reset() {
       return Promise.resolve();
     }
@@ -267,5 +270,151 @@ describe('WorkbenchStore chat lifecycle', () => {
 
     store.resetAutoHeal();
     expect(store.autoHealState.get().attempts).toBe(0);
+  });
+
+  it('reports, deduplicates, auto-clears preview errors, and dispatches one-click AI fix requests', async () => {
+    const store = new WorkbenchStore();
+
+    expect(
+      store.reportPreviewError({
+        kind: 'uncaught-exception',
+        message: 'ResizeObserver loop limit exceeded',
+      }),
+    ).toBeNull();
+    expect(store.actionAlert.get()).toBeUndefined();
+
+    const first = store.reportPreviewError({
+      kind: 'vite-overlay',
+      title: 'Vite Build Error',
+      message: 'Failed to resolve import "./Widget" from "src/App.tsx"',
+    });
+    expect(first).not.toBeNull();
+    expect(store.actionAlert.get()?.title).toBe('Vite Build Error');
+
+    const duplicate = store.reportPreviewError({
+      kind: 'vite-overlay',
+      title: 'Vite Build Error',
+      message: 'Failed to resolve import "./Widget" from "src/App.tsx"',
+    });
+    expect(duplicate).toEqual(store.actionAlert.get());
+
+    const fixResult = await store.requestAiErrorFix();
+    expect(fixResult.started).toBe(true);
+    expect(store.pendingAiFixRequest.get()?.prompt).toContain('Vite Build Error');
+    expect(store.autoHealState.get().attempts).toBe(1);
+
+    store.clearResolvedPreviewAlert();
+    expect(store.actionAlert.get()).toBeUndefined();
+
+    store.actionAlert.set({
+      type: 'error',
+      title: 'Command Failed',
+      description: 'npm install failed',
+      content: 'ERR! 404',
+      source: 'terminal',
+    });
+    store.clearResolvedPreviewAlert();
+    expect(store.actionAlert.get()?.source).toBe('terminal');
+  });
+
+  it('creates one automatic pre-AI-edit checkpoint per message, skips template artifacts, and clears on rollback', async () => {
+    const store = new WorkbenchStore();
+    const runAction = vi.fn(async () => undefined);
+
+    store.artifacts.setKey('imported-files', {
+      id: 'imported-files',
+      runner: {
+        actions: map({ f0: { type: 'file', filePath: 'package.json', content: '{}' } }),
+        runAction,
+      },
+    } as unknown as ArtifactState);
+
+    await store.loadCheckpoints();
+
+    const initialAiCount = store.checkpoints.get().filter((cp) => cp.reason === 'ai-artifact').length;
+
+    await store._runAction({
+      artifactId: 'imported-files',
+      messageId: 'msg-import',
+      actionId: 'f0',
+      action: { type: 'file', filePath: 'package.json', content: '{}' },
+    });
+
+    expect(store.lastAiEditCheckpoint.get()).toBeUndefined();
+
+    store.artifacts.setKey('ai-art', {
+      id: 'ai-art',
+      runner: {
+        actions: map({
+          f1: { type: 'file', filePath: 'src/App.tsx', content: 'export default 1;' },
+          f2: { type: 'file', filePath: 'src/main.tsx', content: 'export default 2;' },
+        }),
+        runAction,
+      },
+    } as unknown as ArtifactState);
+
+    await store._runAction({
+      artifactId: 'ai-art',
+      messageId: 'msg-ai-1',
+      actionId: 'f1',
+      action: { type: 'file', filePath: 'src/App.tsx', content: 'export default 1;' },
+    });
+    await store._runAction({
+      artifactId: 'ai-art',
+      messageId: 'msg-ai-1',
+      actionId: 'f2',
+      action: { type: 'file', filePath: 'src/main.tsx', content: 'export default 2;' },
+    });
+
+    const summary = store.lastAiEditCheckpoint.get();
+    expect(summary).toBeDefined();
+    expect(summary?.messageId).toBe('msg-ai-1');
+    expect(summary?.filePaths).toEqual(['src/App.tsx', 'src/main.tsx']);
+    expect(store.checkpoints.get().filter((cp) => cp.reason === 'ai-artifact')).toHaveLength(initialAiCount + 1);
+
+    await store.rollbackToCheckpoint(summary!.id);
+    expect(store.lastAiEditCheckpoint.get()).toBeUndefined();
+  });
+
+  it('automatically schedules AI auto-heal on preview errors when autoInstallAndHealEnabled is true', async () => {
+    vi.useFakeTimers();
+
+    try {
+      const store = new WorkbenchStore();
+      store.setAutoInstallAndHealEnabled(true);
+
+      store.reportPreviewError({
+        kind: 'vite-overlay',
+        title: 'Vite Syntax Error',
+        message: 'Unexpected token in src/App.tsx',
+      });
+
+      await vi.advanceTimersByTimeAsync(900);
+
+      expect(store.pendingAiFixRequest.get()?.prompt).toContain('Vite Syntax Error');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not auto-trigger AI auto-heal when autoInstallAndHealEnabled is disabled', async () => {
+    vi.useFakeTimers();
+
+    try {
+      const store = new WorkbenchStore();
+      store.setAutoInstallAndHealEnabled(false);
+
+      store.reportPreviewError({
+        kind: 'vite-overlay',
+        title: 'Vite Syntax Error',
+        message: 'Unexpected token in src/App.tsx',
+      });
+
+      await vi.advanceTimersByTimeAsync(1000);
+
+      expect(store.pendingAiFixRequest.get()).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
