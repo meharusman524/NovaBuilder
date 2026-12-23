@@ -1,6 +1,6 @@
 # NovaBuilder
 
-**NovaBuilder** (`v1.0.4`) is an AI-powered full-stack web application builder, browser-based IDE, multi-provider LLM workbench, and SEO publishing suite built with **React Router**, **Vite**, **WebContainers**, **UnoCSS**, and **Electron**.
+**NovaBuilder** (`v1.0.5`) is an AI-powered full-stack web application builder, browser-based IDE, multi-provider LLM workbench, and SEO publishing suite built with **React Router**, **Vite**, **WebContainers**, **UnoCSS**, and **Electron**.
 
 Use NovaBuilder to generate, edit, preview, debug, and deploy complete web applications directly in your browser or desktop app—and author, illustrate, optimize, and publish full SEO articles to your projects, WordPress, or Google Blogger from the built-in **Blog & Article Studio**.
 
