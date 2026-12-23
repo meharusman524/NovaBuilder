@@ -108,9 +108,11 @@ export default class OpenAILikeProvider extends BaseProvider {
 
     for (const url of uniqueCandidateUrls) {
       try {
+        const appVersion = typeof __APP_VERSION === 'string' && __APP_VERSION.trim() ? __APP_VERSION.trim() : '';
+
         const headers: Record<string, string> = {
           Accept: 'application/json',
-          'User-Agent': 'NovaBuilder/1.0.4',
+          'User-Agent': appVersion ? `NovaBuilder/${appVersion}` : 'NovaBuilder',
         };
 
         if (apiKey) {

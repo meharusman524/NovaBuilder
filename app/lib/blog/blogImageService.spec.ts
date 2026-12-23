@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  BLOG_IMAGE_STYLES,
+  DEFAULT_NEGATIVE_PROMPT,
   buildBlogImageFileName,
   buildBlogImagePrompt,
   checkImageEngineStatusDetail,
@@ -376,5 +378,153 @@ describe('self-contained blogImageService', () => {
       cfg_scale: 1.5,
       sampler_name: 'lcm',
     });
+  });
+
+  it('exposes 8 visual styles with preview swatch gradients and orbs', () => {
+    expect(BLOG_IMAGE_STYLES).toHaveLength(8);
+
+    for (const style of BLOG_IMAGE_STYLES) {
+      expect(style.swatchGradient).toContain('linear-gradient');
+      expect(style.swatchOrb).toContain('radial-gradient');
+    }
+
+    expect(DEFAULT_NEGATIVE_PROMPT).toContain('watermark');
+  });
+
+  it('applies qualityPreset, aspectRatio, and negativePrompt in api.blog.images', async () => {
+    const capturedPayloads: Array<Record<string, unknown>> = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+
+      if (url.endsWith('/sdapi/v1/sd-models') || url.endsWith('/health')) {
+        return { ok: true, status: 200 } as Response;
+      }
+
+      if (url.endsWith('/sdapi/v1/txt2img')) {
+        capturedPayloads.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>);
+
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ images: ['aW1hZ2U='] }),
+        } as Response;
+      }
+
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await blogImagesAction({
+      request: new Request('http://localhost:3000/api/blog/images', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'generate',
+          query: 'Moody studio desk',
+          style: 'cinematic-moody',
+          mode: 'cover',
+          qualityPreset: 'balanced',
+          aspectRatio: 'og-191-1',
+          negativePrompt: 'logo, frame, watermark',
+          seed: 42,
+        }),
+      }),
+    } as never);
+
+    await blogImagesAction({
+      request: new Request('http://localhost:3000/api/blog/images', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'generate',
+          query: 'Square neon graphic',
+          style: 'neon-cyber',
+          mode: 'cover',
+          qualityPreset: 'detailed',
+          aspectRatio: 'square-1-1',
+          seed: 43,
+        }),
+      }),
+    } as never);
+
+    expect(capturedPayloads[0]).toMatchObject({
+      width: 768,
+      height: 400,
+      steps: 6,
+      cfg_scale: 1.3,
+      negative_prompt: 'logo, frame, watermark',
+      seed: 42,
+    });
+    expect(capturedPayloads[1]).toMatchObject({
+      width: 512,
+      height: 512,
+      steps: 8,
+      cfg_scale: 1.5,
+      seed: 43,
+    });
+  });
+
+  it('returns aborted=true when api.blog.images caller aborts and throws AbortError in generateBlogImage', async () => {
+    const callerController = new AbortController();
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+
+      if (url.endsWith('/sdapi/v1/sd-models') || url.endsWith('/health')) {
+        return { ok: true, status: 200 } as Response;
+      }
+
+      if (url.endsWith('/sdapi/v1/txt2img')) {
+        callerController.abort();
+
+        return new Promise<Response>((_resolve, reject) => {
+          const onAbort = () => {
+            const err = new Error('The operation was aborted.');
+            err.name = 'AbortError';
+            reject(err);
+          };
+
+          if (init?.signal?.aborted) {
+            onAbort();
+          } else {
+            init?.signal?.addEventListener('abort', onAbort, { once: true });
+          }
+        });
+      }
+
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const apiRes = await blogImagesAction({
+      request: new Request('http://localhost:3000/api/blog/images', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'generate', query: 'Cancel me', mode: 'cover' }),
+        signal: callerController.signal,
+      }),
+    } as never);
+
+    const apiJson = (await apiRes.json()) as { available: boolean; aborted?: boolean; fallback: string };
+    expect(apiJson).toMatchObject({
+      available: false,
+      aborted: true,
+      fallback: 'canvas',
+    });
+
+    const clientController = new AbortController();
+    clientController.abort();
+
+    await expect(
+      generateBlogImage({
+        prompt: 'Cancelled client request',
+        slug: 'cancelled-client-request',
+        mode: 'cover',
+        engineMode: 'auto',
+        saveToProject: false,
+        signal: clientController.signal,
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
   });
 });

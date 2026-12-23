@@ -182,6 +182,7 @@ declare global {
   .then(({ win, trustedOrigin }) => {
     setupImageEngine(win, trustedOrigin);
     setupDesktopRuntime(win, trustedOrigin);
+    void setupAutoUpdater(win, trustedOrigin);
 
     return setupMenu(win);
   });
@@ -195,5 +196,3 @@ app.on('window-all-closed', () => {
 if (isDev) {
   reloadOnChange();
 }
-
-setupAutoUpdater();

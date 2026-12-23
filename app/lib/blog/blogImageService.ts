@@ -1,12 +1,23 @@
 import { slugifyTitle } from '~/lib/blog/blogDraftStore';
 import {
   BLOG_IMAGE_STYLES,
+  DEFAULT_IMAGE_ADJUSTMENTS,
+  DEFAULT_NEGATIVE_PROMPT,
+  IMAGE_ASPECT_RATIOS,
+  IMAGE_QUALITY_PRESETS,
   buildBlogImagePrompt,
+  enhanceBlogImagePrompt,
+  getAspectRatioMeta,
   sanitizeImageSearchQuery,
   type BlogImageStyle,
   type BlogImageStyleMeta,
+  type ImageAdjustments,
+  type ImageAspectRatio,
+  type ImageAspectRatioMeta,
   type ImageEngineMode,
   type ImageEngineStatus,
+  type ImageQualityPreset,
+  type ImageQualityPresetMeta,
 } from '~/lib/blog/blogImagePrompts';
 import {
   LOCAL_MODEL_CATALOG,
@@ -19,17 +30,31 @@ import { WORK_DIR } from '~/utils/constants';
 
 export {
   BLOG_IMAGE_STYLES,
+  DEFAULT_IMAGE_ADJUSTMENTS,
+  DEFAULT_NEGATIVE_PROMPT,
+  IMAGE_ASPECT_RATIOS,
+  IMAGE_QUALITY_PRESETS,
   LOCAL_MODEL_CATALOG,
   buildBlogImagePrompt,
+  enhanceBlogImagePrompt,
+  getAspectRatioMeta,
   sanitizeImageSearchQuery,
   type BlogImageStyle,
   type BlogImageStyleMeta,
+  type ImageAdjustments,
+  type ImageAspectRatio,
+  type ImageAspectRatioMeta,
   type ImageEngineMode,
   type ImageEngineStatus,
+  type ImageQualityPreset,
+  type ImageQualityPresetMeta,
   type LocalModelCatalogEntry,
   type LocalModelTier,
   type SystemHardwareSpecs,
 };
+
+export type ImageComputeBackend = 'cpu' | 'vulkan' | 'cuda';
+export type PreferredComputeBackend = 'auto' | ImageComputeBackend;
 
 export const IMAGE_ENGINE_MODE_STORAGE_KEY = 'novabuilder.blog.imageEngineMode';
 
@@ -223,12 +248,14 @@ export function renderBrandedCanvasImage(options: {
   prompt: string;
   style?: BlogImageStyle;
   mode?: 'cover' | 'section';
+  aspectRatio?: ImageAspectRatio;
   seed?: number;
   category?: string;
 }): string {
   const mode = options.mode ?? 'cover';
-  const width = mode === 'cover' ? 1200 : 1024;
-  const height = mode === 'cover' ? 630 : 576;
+  const ratioMeta = getAspectRatioMeta(options.aspectRatio, mode);
+  const width = ratioMeta.exportWidth;
+  const height = ratioMeta.exportHeight;
 
   const styleMeta =
     BLOG_IMAGE_STYLES.find((s) => s.id === (options.style ?? 'editorial-photo')) || BLOG_IMAGE_STYLES[0];
@@ -339,6 +366,70 @@ export function renderBrandedCanvasImage(options: {
       ctx.strokeRect(-size / 2, -size / 2, size, size);
       ctx.restore();
     }
+  } else if (styleMeta.id === 'cinematic-moody') {
+    // Diagonal warm film beam & horizon flare
+    const beam = ctx.createLinearGradient(width * 0.45, 0, width, height);
+    beam.addColorStop(0, 'rgba(251, 146, 60, 0)');
+    beam.addColorStop(0.5, 'rgba(251, 146, 60, 0.26)');
+    beam.addColorStop(1, 'rgba(14, 165, 233, 0.16)');
+    ctx.fillStyle = beam;
+    ctx.beginPath();
+    ctx.moveTo(width * 0.48, 0);
+    ctx.lineTo(width, 0);
+    ctx.lineTo(width, height);
+    ctx.lineTo(width * 0.34, height);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.globalAlpha = 0.45;
+    ctx.fillStyle = styleMeta.palette.accent;
+    ctx.fillRect(width * 0.58, height * 0.48, width * 0.34, 3);
+  } else if (styleMeta.id === 'neon-cyber') {
+    // Crisp glowing neon scan bars & concentric arcs
+    for (let i = 0; i < 6; i += 1) {
+      const y = height * (0.2 + i * 0.12);
+      ctx.strokeStyle = i % 2 === 0 ? styleMeta.palette.accent : '#A855F7';
+      ctx.globalAlpha = 0.25 + (i % 3) * 0.1;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(width * (0.58 + rand() * 0.12), y);
+      ctx.lineTo(width * 0.96, y);
+      ctx.stroke();
+    }
+
+    ctx.globalAlpha = 0.32;
+    ctx.strokeStyle = styleMeta.palette.accent;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(width * 0.78, height * 0.5, height * 0.28, -Math.PI * 0.35, Math.PI * 0.65);
+    ctx.stroke();
+  } else if (styleMeta.id === 'watercolor-art') {
+    // Overlapping soft pigment washes
+    const hues = ['#F472B6', '#C084FC', '#38BDF8', '#FDA4AF'];
+
+    for (let i = 0; i < 5; i += 1) {
+      const cx = width * (0.62 + rand() * 0.3);
+      const cy = height * (0.22 + rand() * 0.58);
+      const r = 90 + rand() * 140;
+      const wash = ctx.createRadialGradient(cx, cy, r * 0.15, cx, cy, r);
+      wash.addColorStop(0, hues[i % hues.length]);
+      wash.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.globalAlpha = 0.22;
+      ctx.fillStyle = wash;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (styleMeta.id === 'minimal-product') {
+    // Clean architectural rounded frame & subtle hairline dot
+    ctx.globalAlpha = 0.2;
+    ctx.strokeStyle = styleMeta.palette.accent;
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(width * 0.68, height * 0.22, width * 0.22, height * 0.56);
+    ctx.globalAlpha = 0.35;
+    ctx.beginPath();
+    ctx.arc(width * 0.79, height * 0.5, 42, 0, Math.PI * 2);
+    ctx.stroke();
   } else {
     // Editorial / Illustration layered abstract composition
     for (let i = 0; i < 3; i += 1) {
@@ -487,6 +578,9 @@ export interface ImageEngineStatusDetail {
   recommendedModelId?: string;
   recommendedModelFilename?: string;
   downloadingModelId?: string;
+  computeBackend?: ImageComputeBackend;
+  preferredBackend?: PreferredComputeBackend;
+  availableBackends?: ImageComputeBackend[];
   via: 'electron-ipc' | 'http-probe' | 'fallback';
 }
 
@@ -501,6 +595,9 @@ export interface ElectronImageEngineBridge {
     recommendedModelId?: string;
     recommendedModelFilename?: string;
     downloadingModelId?: string;
+    computeBackend?: ImageComputeBackend;
+    preferredBackend?: PreferredComputeBackend;
+    availableBackends?: ImageComputeBackend[];
   }>;
   listModels?: () => Promise<{
     models: LocalImageModelInfo[];
@@ -528,6 +625,12 @@ export interface ElectronImageEngineBridge {
     model?: LocalImageModelInfo;
     error?: string;
   }>;
+  setBackend?: (backend: PreferredComputeBackend) => Promise<{
+    status?: ImageEngineStatus;
+    computeBackend?: ImageComputeBackend;
+    preferredBackend?: PreferredComputeBackend;
+    availableBackends?: ImageComputeBackend[];
+  }>;
   openModelsFolder?: () => Promise<{ ok: boolean; path?: string; error?: string }>;
   restartEngine?: () => Promise<{ status?: ImageEngineStatus; progress?: number; port?: number }>;
   onStatusChange?: (
@@ -541,6 +644,9 @@ export interface ElectronImageEngineBridge {
       recommendedModelId?: string;
       recommendedModelFilename?: string;
       downloadingModelId?: string;
+      computeBackend?: ImageComputeBackend;
+      preferredBackend?: PreferredComputeBackend;
+      availableBackends?: ImageComputeBackend[];
     }) => void,
   ) => () => void;
 }
@@ -685,6 +791,9 @@ export async function checkImageEngineStatusDetail(options?: {
           ...(result.recommendedModelId ? { recommendedModelId: result.recommendedModelId } : {}),
           ...(result.recommendedModelFilename ? { recommendedModelFilename: result.recommendedModelFilename } : {}),
           ...(result.downloadingModelId ? { downloadingModelId: result.downloadingModelId } : {}),
+          ...(result.computeBackend ? { computeBackend: result.computeBackend } : {}),
+          ...(result.preferredBackend ? { preferredBackend: result.preferredBackend } : {}),
+          ...(result.availableBackends ? { availableBackends: result.availableBackends } : {}),
           endpoint: `http://127.0.0.1:${result.port || 7865}`,
           via: 'electron-ipc',
           checkedAt: new Date().toISOString(),
@@ -753,8 +862,18 @@ export async function checkImageEngineStatus(options?: { allowHttpProbe?: boolea
  * Re-encodes any browser-supported image data URL (e.g., PNG from sd-server)
  * into a genuine JPEG (`image/jpeg`) data URL so `.jpg` files always contain JPEG bytes.
  */
-export async function convertDataUrlToJpegDataUrl(dataUrl: string, quality = 0.9): Promise<string> {
-  if (/^data:image\/jpe?g;/i.test(dataUrl) || typeof document === 'undefined' || typeof Image === 'undefined') {
+export async function convertDataUrlToJpegDataUrl(
+  dataUrl: string,
+  quality = 0.9,
+  dimensions?: { targetWidth: number; targetHeight: number },
+): Promise<string> {
+  const needsResize = Boolean(dimensions && dimensions.targetWidth > 0 && dimensions.targetHeight > 0);
+
+  if (
+    (!needsResize && /^data:image\/jpe?g;/i.test(dataUrl)) ||
+    typeof document === 'undefined' ||
+    typeof Image === 'undefined'
+  ) {
     return dataUrl;
   }
 
@@ -763,18 +882,50 @@ export async function convertDataUrlToJpegDataUrl(dataUrl: string, quality = 0.9
 
     img.onload = () => {
       try {
-        const canvas = document.createElement('canvas');
-        canvas.width = img.naturalWidth || img.width;
-        canvas.height = img.naturalHeight || img.height;
+        const srcW = img.naturalWidth || img.width;
+        const srcH = img.naturalHeight || img.height;
 
-        const ctx = canvas.getContext('2d');
-
-        if (!ctx || canvas.width === 0 || canvas.height === 0) {
+        if (srcW === 0 || srcH === 0) {
           resolve(dataUrl);
           return;
         }
 
-        ctx.drawImage(img, 0, 0);
+        const outW = needsResize ? dimensions!.targetWidth : srcW;
+        const outH = needsResize ? dimensions!.targetHeight : srcH;
+
+        const canvas = document.createElement('canvas');
+        canvas.width = outW;
+        canvas.height = outH;
+
+        const ctx = canvas.getContext('2d');
+
+        if (!ctx) {
+          resolve(dataUrl);
+          return;
+        }
+
+        // Cover center-crop so output always fills exact target aspect ratio cleanly
+        const srcRatio = srcW / srcH;
+        const dstRatio = outW / outH;
+
+        let sx = 0;
+        let sy = 0;
+        let sw = srcW;
+        let sh = srcH;
+
+        if (needsResize && Math.abs(srcRatio - dstRatio) > 0.01) {
+          if (srcRatio > dstRatio) {
+            sw = Math.round(srcH * dstRatio);
+            sx = Math.round((srcW - sw) / 2);
+          } else {
+            sh = Math.round(srcW / dstRatio);
+            sy = Math.round((srcH - sh) / 2);
+          }
+        }
+
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, outW, outH);
         resolve(canvas.toDataURL('image/jpeg', quality));
       } catch {
         resolve(dataUrl);
@@ -799,14 +950,19 @@ export async function generateBlogImage(options: {
   mode?: 'cover' | 'section';
   engineMode?: ImageEngineMode;
   modelFilename?: string;
+  negativePrompt?: string;
+  qualityPreset?: ImageQualityPreset;
+  aspectRatio?: ImageAspectRatio;
   seed?: number;
   sectionIndex?: number;
   category?: string;
   saveToProject?: boolean;
+  signal?: AbortSignal;
 }): Promise<BlogImageResult> {
   const mode = options.mode ?? 'cover';
   const style = options.style ?? 'editorial-photo';
   const engineMode: ImageEngineMode = options.engineMode ?? getPreferredImageEngineMode();
+  const ratioMeta = getAspectRatioMeta(options.aspectRatio, mode);
   const caption = options.prompt.trim() || (mode === 'cover' ? 'Article cover' : 'Section visual');
 
   let dataUrl: string | null = null;
@@ -814,10 +970,17 @@ export async function generateBlogImage(options: {
   let fallbackReason: string | undefined;
 
   if (engineMode !== 'canvas') {
+    if (options.signal?.aborted) {
+      const abortErr = new Error('Image generation cancelled.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+
     try {
       const response = await fetch('/api/blog/images', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        ...(options.signal ? { signal: options.signal } : {}),
         body: JSON.stringify({
           action: 'generate',
           query: caption,
@@ -826,6 +989,9 @@ export async function generateBlogImage(options: {
           seed: options.seed,
           engineMode,
           ...(options.modelFilename ? { modelFilename: options.modelFilename } : {}),
+          ...(options.negativePrompt?.trim() ? { negativePrompt: options.negativePrompt.trim() } : {}),
+          ...(options.qualityPreset ? { qualityPreset: options.qualityPreset } : {}),
+          ...(options.aspectRatio ? { aspectRatio: options.aspectRatio } : {}),
         }),
       });
 
@@ -834,10 +1000,20 @@ export async function generateBlogImage(options: {
           available?: boolean;
           dataUrl?: string;
           error?: string;
+          aborted?: boolean;
         };
 
+        if (payload.aborted || options.signal?.aborted) {
+          const abortErr = new Error('Image generation cancelled.');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
+
         if (payload.available && typeof payload.dataUrl === 'string' && payload.dataUrl.startsWith('data:image/')) {
-          dataUrl = await convertDataUrlToJpegDataUrl(payload.dataUrl, 0.9);
+          dataUrl = await convertDataUrlToJpegDataUrl(payload.dataUrl, 0.9, {
+            targetWidth: ratioMeta.exportWidth,
+            targetHeight: ratioMeta.exportHeight,
+          });
           source = 'local-engine';
         } else if (payload.error) {
           fallbackReason = payload.error;
@@ -846,6 +1022,12 @@ export async function generateBlogImage(options: {
         fallbackReason = `Image API returned HTTP ${response.status}.`;
       }
     } catch (error) {
+      if ((error instanceof Error && error.name === 'AbortError') || options.signal?.aborted) {
+        const abortErr = new Error('Image generation cancelled.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+
       fallbackReason = error instanceof Error ? error.message : 'Unable to reach local image API.';
     }
 
@@ -863,6 +1045,7 @@ export async function generateBlogImage(options: {
       prompt: caption,
       style,
       mode,
+      aspectRatio: options.aspectRatio,
       seed: options.seed,
       category: options.category,
     });
@@ -891,4 +1074,189 @@ export async function generateBlogImage(options: {
     publicUrl,
     ...(fallbackReason && source === 'canvas' ? { fallbackReason } : {}),
   };
+}
+
+export async function setLocalImageComputeBackend(backend: PreferredComputeBackend): Promise<{
+  supported: boolean;
+  computeBackend?: ImageComputeBackend;
+  preferredBackend?: PreferredComputeBackend;
+  availableBackends?: ImageComputeBackend[];
+}> {
+  const bridge = getElectronImageEngineBridge();
+
+  if (!bridge?.setBackend) {
+    return { supported: false };
+  }
+
+  const res = await bridge.setBackend(backend);
+
+  return {
+    supported: true,
+    computeBackend: res?.computeBackend,
+    preferredBackend: res?.preferredBackend,
+    availableBackends: res?.availableBackends,
+  };
+}
+
+function wrapOverlayText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number, maxLines: number): string[] {
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  const lines: string[] = [];
+
+  let current = '';
+
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word;
+
+    if (ctx.measureText(candidate).width <= maxWidth) {
+      current = candidate;
+    } else {
+      if (current) {
+        lines.push(current);
+      }
+
+      current = word;
+
+      if (lines.length >= maxLines - 1) {
+        break;
+      }
+    }
+  }
+
+  if (current && lines.length < maxLines) {
+    lines.push(current);
+  }
+
+  return lines;
+}
+
+/**
+ * Applies brightness/contrast/saturation adjustments and optional bottom headline overlay,
+ * returning a baked JPEG data URL ready for saving or downloading.
+ */
+export async function applyImageAdjustmentsAndExportJpeg(
+  dataUrl: string,
+  adjustments: ImageAdjustments,
+  options?: { targetWidth?: number; targetHeight?: number; quality?: number },
+): Promise<string> {
+  const isNeutral =
+    adjustments.brightness === 100 &&
+    adjustments.contrast === 100 &&
+    adjustments.saturation === 100 &&
+    (!adjustments.showTitleOverlay || !adjustments.overlayText?.trim());
+
+  if (isNeutral) {
+    return convertDataUrlToJpegDataUrl(
+      dataUrl,
+      options?.quality ?? 0.9,
+      options?.targetWidth && options?.targetHeight
+        ? { targetWidth: options.targetWidth, targetHeight: options.targetHeight }
+        : undefined,
+    );
+  }
+
+  if (typeof document === 'undefined' || typeof Image === 'undefined') {
+    return dataUrl;
+  }
+
+  return new Promise((resolve) => {
+    const img = new Image();
+
+    img.onload = () => {
+      try {
+        const srcW = img.naturalWidth || img.width;
+        const srcH = img.naturalHeight || img.height;
+
+        if (!srcW || !srcH) {
+          resolve(dataUrl);
+
+          return;
+        }
+
+        const outW = options?.targetWidth || srcW;
+        const outH = options?.targetHeight || srcH;
+        const canvas = document.createElement('canvas');
+        canvas.width = outW;
+        canvas.height = outH;
+
+        const ctx = canvas.getContext('2d');
+
+        if (!ctx) {
+          resolve(dataUrl);
+
+          return;
+        }
+
+        const srcRatio = srcW / srcH;
+        const dstRatio = outW / outH;
+
+        let sx = 0;
+        let sy = 0;
+        let sw = srcW;
+        let sh = srcH;
+
+        if (Math.abs(srcRatio - dstRatio) > 0.01) {
+          if (srcRatio > dstRatio) {
+            sw = Math.round(srcH * dstRatio);
+            sx = Math.round((srcW - sw) / 2);
+          } else {
+            sh = Math.round(srcW / dstRatio);
+            sy = Math.round((srcH - sh) / 2);
+          }
+        }
+
+        ctx.save();
+        ctx.filter = `brightness(${adjustments.brightness}%) contrast(${adjustments.contrast}%) saturate(${adjustments.saturation}%)`;
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, outW, outH);
+        ctx.restore();
+
+        if (adjustments.showTitleOverlay && adjustments.overlayText?.trim()) {
+          const scrim = ctx.createLinearGradient(0, outH * 0.42, 0, outH);
+          scrim.addColorStop(0, 'rgba(9, 7, 20, 0)');
+          scrim.addColorStop(0.55, 'rgba(9, 7, 20, 0.58)');
+          scrim.addColorStop(1, 'rgba(9, 7, 20, 0.88)');
+          ctx.fillStyle = scrim;
+          ctx.fillRect(0, outH * 0.42, outW, outH * 0.58);
+
+          const fontSize = Math.max(20, Math.round(Math.min(outW, outH) * 0.072));
+          const padX = Math.round(outW * 0.06);
+          const padBottom = Math.round(outH * 0.08);
+          ctx.font = `700 ${fontSize}px system-ui, -apple-system, Segoe UI, sans-serif`;
+          ctx.fillStyle = '#FFFFFF';
+          ctx.textBaseline = 'bottom';
+
+          const lines = wrapOverlayText(ctx, adjustments.overlayText.trim(), outW - padX * 2, 2);
+          const lineHeight = Math.round(fontSize * 1.18);
+
+          lines.forEach((line, index) => {
+            const y = outH - padBottom - (lines.length - 1 - index) * lineHeight;
+            ctx.fillText(line, padX, y);
+          });
+        }
+
+        resolve(canvas.toDataURL('image/jpeg', options?.quality ?? 0.9));
+      } catch {
+        resolve(dataUrl);
+      }
+    };
+
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
+export function downloadImageDataUrl(dataUrl: string, filename: string): void {
+  if (typeof document === 'undefined' || !dataUrl) {
+    return;
+  }
+
+  const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, '-') || 'blog-image.jpg';
+  const anchor = document.createElement('a');
+  anchor.href = dataUrl;
+  anchor.download = safeName;
+  anchor.style.display = 'none';
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
 }

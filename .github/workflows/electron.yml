@@ -88,6 +88,21 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y rpm
 
+      - name: Sync app version with release tag
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+        run: |
+          if [ -n "$RELEASE_TAG" ]; then
+            CLEAN_VERSION="${RELEASE_TAG#v}"
+            if [[ "$CLEAN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+              echo "Syncing package.json version to $CLEAN_VERSION (from tag $RELEASE_TAG)"
+              pnpm version "$CLEAN_VERSION" --no-git-tag-version --allow-same-version
+            else
+              echo "Skipping version sync: '$RELEASE_TAG' is not a semver tag."
+            fi
+          fi
+
       # Build
       - name: Build Electron app
         env:
@@ -129,6 +144,8 @@ jobs:
             dist/*.rpm
             dist/*.AppImage
             dist/*.zip
+            dist/*.blockmap
+            dist/latest*.yml
           if-no-files-found: ignore
           retention-days: 7
 
@@ -180,5 +197,7 @@ jobs:
             release-artifacts/*.rpm
             release-artifacts/*.AppImage
             release-artifacts/*.zip
+            release-artifacts/*.blockmap
+            release-artifacts/latest*.yml
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

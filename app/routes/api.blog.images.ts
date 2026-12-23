@@ -1,10 +1,15 @@
 import type { ActionFunctionArgs } from 'react-router';
 import {
+  DEFAULT_NEGATIVE_PROMPT,
+  IMAGE_QUALITY_PRESETS,
   buildBlogImagePrompt,
+  getAspectRatioMeta,
   sanitizeImageSearchQuery,
   type BlogImageStyle,
+  type ImageAspectRatio,
   type ImageEngineMode,
   type ImageEngineStatus,
+  type ImageQualityPreset,
 } from '~/lib/blog/blogImagePrompts';
 import { getInferencePresetForModel } from '~/lib/blog/localModelCatalog';
 
@@ -118,21 +123,67 @@ export async function loader() {
   return jsonOk(await buildStatusPayload());
 }
 
+function sanitizeNegativePrompt(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    return DEFAULT_NEGATIVE_PROMPT;
+  }
+
+  const cleaned = raw.replace(/\s+/g, ' ').trim().slice(0, 240);
+
+  return cleaned || DEFAULT_NEGATIVE_PROMPT;
+}
+
 async function generateWithLocalEngine(options: {
   prompt: string;
   style: BlogImageStyle;
   mode: 'cover' | 'section';
   seed?: number;
   modelFilename?: string;
-}): Promise<{ dataUrl: string | null; error?: string }> {
+  negativePrompt?: string;
+  qualityPreset?: ImageQualityPreset;
+  aspectRatio?: ImageAspectRatio;
+  signal?: AbortSignal;
+}): Promise<{ dataUrl: string | null; error?: string; aborted?: boolean }> {
   const preset = getInferencePresetForModel(options.modelFilename);
-  const width = options.mode === 'cover' ? 768 : 512;
-  const height = options.mode === 'cover' ? 432 : 512;
+
+  const qualityMeta =
+    IMAGE_QUALITY_PRESETS.find((item) => item.id === options.qualityPreset) ?? IMAGE_QUALITY_PRESETS[0];
+
+  const steps = Math.max(1, Math.min(20, preset.steps + qualityMeta.stepDelta));
+  const cfgScale = Math.round((preset.cfgScale + qualityMeta.cfgDelta) * 10) / 10;
+
+  let width = options.mode === 'cover' ? 768 : 512;
+  let height = options.mode === 'cover' ? 432 : 512;
+
+  if (options.aspectRatio) {
+    const ratioMeta = getAspectRatioMeta(options.aspectRatio, options.mode);
+    width = ratioMeta.localWidth;
+    height = ratioMeta.localHeight;
+  }
+
   const seed = Number.isFinite(options.seed) ? Math.floor(options.seed!) : -1;
   const fullPrompt = buildBlogImagePrompt(options.prompt, options.style, options.mode);
+  const negativePrompt = sanitizeNegativePrompt(options.negativePrompt);
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), LOCAL_GENERATION_TIMEOUT_MS);
+
+  let timedOut = false;
+
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, LOCAL_GENERATION_TIMEOUT_MS);
+
+  const onParentAbort = () => controller.abort();
+
+  if (options.signal) {
+    if (options.signal.aborted) {
+      clearTimeout(timeout);
+      return { dataUrl: null, aborted: true, error: 'Image generation cancelled.' };
+    }
+
+    options.signal.addEventListener('abort', onParentAbort, { once: true });
+  }
 
   try {
     const response = await fetch(`${LOCAL_ENGINE_ORIGIN}/sdapi/v1/txt2img`, {
@@ -141,11 +192,11 @@ async function generateWithLocalEngine(options: {
       signal: controller.signal,
       body: JSON.stringify({
         prompt: fullPrompt,
-        negative_prompt: 'text, watermark, signature, blurry, low quality, distorted',
+        negative_prompt: negativePrompt,
         width,
         height,
-        steps: preset.steps,
-        cfg_scale: preset.cfgScale,
+        steps,
+        cfg_scale: cfgScale,
         sampler_name: preset.samplerName,
         seed,
       }),
@@ -183,6 +234,11 @@ async function generateWithLocalEngine(options: {
     };
   } catch (error) {
     const isAbort = error instanceof Error && error.name === 'AbortError';
+
+    if (isAbort && !timedOut) {
+      return { dataUrl: null, aborted: true, error: 'Image generation cancelled.' };
+    }
+
     return {
       dataUrl: null,
       error: isAbort
@@ -193,6 +249,7 @@ async function generateWithLocalEngine(options: {
     };
   } finally {
     clearTimeout(timeout);
+    options.signal?.removeEventListener('abort', onParentAbort);
   }
 }
 
@@ -209,6 +266,9 @@ export async function action({ request }: ActionFunctionArgs) {
     seed?: number;
     engineMode?: ImageEngineMode;
     modelFilename?: string;
+    negativePrompt?: string;
+    qualityPreset?: ImageQualityPreset;
+    aspectRatio?: ImageAspectRatio;
   };
 
   try {
@@ -249,12 +309,27 @@ export async function action({ request }: ActionFunctionArgs) {
       typeof body.modelFilename === 'string' && body.modelFilename.trim()
         ? body.modelFilename.trim()
         : probe.activeModelTitle;
+
+    const qualityPreset: ImageQualityPreset | undefined =
+      body.qualityPreset === 'fast' || body.qualityPreset === 'balanced' || body.qualityPreset === 'detailed'
+        ? body.qualityPreset
+        : undefined;
+
+    const aspectRatio: ImageAspectRatio | undefined =
+      body.aspectRatio === 'og-191-1' || body.aspectRatio === 'wide-16-9' || body.aspectRatio === 'square-1-1'
+        ? body.aspectRatio
+        : undefined;
+
     const result = await generateWithLocalEngine({
       prompt: query,
       style,
       mode,
       seed: body.seed,
       modelFilename: modelHint,
+      negativePrompt: body.negativePrompt,
+      qualityPreset,
+      aspectRatio,
+      signal: request.signal,
     });
 
     if (result.dataUrl) {
@@ -270,6 +345,7 @@ export async function action({ request }: ActionFunctionArgs) {
       available: false,
       status: 'ready' satisfies ImageEngineStatus,
       fallback: 'canvas',
+      ...(result.aborted ? { aborted: true } : {}),
       error: result.error,
     });
   }

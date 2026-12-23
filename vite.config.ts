@@ -68,9 +68,22 @@ export default defineConfig((config) => {
     .filter(Boolean);
   const allowedHosts = ['localhost', '127.0.0.1', '[::1]', '.run.app', ...extraAllowedHosts];
 
+  let appVersion = process.env.npm_package_version || '0.0.0';
+
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')) as { version?: string };
+
+    if (pkg.version) {
+      appVersion = pkg.version;
+    }
+  } catch {
+    // Keep fallback version
+  }
+
   return {
     define: {
       'process.env.NODE_ENV': JSON.stringify(process.env.NODE_ENV),
+      __APP_VERSION: JSON.stringify(appVersion),
 
       // Ensure process.cwd is defined as a function for path-browserify compatibility
       'process.cwd': '() => "/"',

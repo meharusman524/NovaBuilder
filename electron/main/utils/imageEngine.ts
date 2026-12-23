@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -40,6 +40,9 @@ export interface LocalImageModelInfo {
   recommended?: boolean;
 }
 
+export type ImageComputeBackend = 'cpu' | 'vulkan' | 'cuda';
+export type PreferredComputeBackend = 'auto' | ImageComputeBackend;
+
 export interface LocalImageEngineInfo {
   status: LocalImageEngineStatus;
   port: number;
@@ -53,6 +56,9 @@ export interface LocalImageEngineInfo {
   recommendedModelId?: string;
   recommendedModelFilename?: string;
   downloadingModelId?: string;
+  computeBackend?: ImageComputeBackend;
+  preferredBackend?: PreferredComputeBackend;
+  availableBackends?: ImageComputeBackend[];
 }
 
 export const SD_SERVER_BINARY_CONFIG = {
@@ -62,6 +68,42 @@ export const SD_SERVER_BINARY_CONFIG = {
   expectedSize: 20695845,
   expectedSha256: 'fa991190195da788f873747ce691e61029372ced8bcf40a34dc7dacce32826bc',
 } as const;
+
+export const SD_SERVER_BACKEND_CONFIGS: Record<
+  ImageComputeBackend,
+  {
+    backend: ImageComputeBackend;
+    label: string;
+    filename: string;
+    url: string;
+    expectedSize?: number;
+    expectedSha256?: string;
+  }
+> = {
+  cpu: {
+    backend: 'cpu',
+    label: 'CPU',
+    filename: SD_SERVER_BINARY_CONFIG.filename,
+    url: SD_SERVER_BINARY_CONFIG.url,
+    expectedSize: SD_SERVER_BINARY_CONFIG.expectedSize,
+    expectedSha256: SD_SERVER_BINARY_CONFIG.expectedSha256,
+  },
+  vulkan: {
+    backend: 'vulkan',
+    label: 'Vulkan GPU',
+    filename: 'sd-master-4aaf34b-bin-win-vulkan-x64.zip',
+    url: 'https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1260-4aaf34b/sd-master-4aaf34b-bin-win-vulkan-x64.zip',
+  },
+  cuda: {
+    backend: 'cuda',
+    label: 'CUDA GPU',
+    filename: 'sd-master-4aaf34b-bin-win-cuda12-x64.zip',
+    url: 'https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1260-4aaf34b/sd-master-4aaf34b-bin-win-cuda12-x64.zip',
+  },
+};
+
+const ALLOWED_BINARY_RELEASE_PREFIX =
+  'https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1260-4aaf34b/';
 
 export const SD_TURBO_MODEL_CONFIG = {
   filename: DEFAULT_LOCAL_MODEL.filename,
@@ -102,6 +144,16 @@ export function getImageModelsDir(engineDir: string): string {
 
 interface EngineConfigFile {
   activeModel?: string;
+  preferredBackend?: PreferredComputeBackend;
+  activeBackend?: ImageComputeBackend;
+}
+
+function isComputeBackend(value: unknown): value is ImageComputeBackend {
+  return value === 'cpu' || value === 'vulkan' || value === 'cuda';
+}
+
+function isPreferredComputeBackend(value: unknown): value is PreferredComputeBackend {
+  return value === 'auto' || isComputeBackend(value);
 }
 
 function readEngineConfig(engineDir: string): EngineConfigFile {
@@ -114,11 +166,19 @@ function readEngineConfig(engineDir: string): EngineConfigFile {
 
     const parsed = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as unknown;
 
-    if (parsed && typeof parsed === 'object' && typeof (parsed as EngineConfigFile).activeModel === 'string') {
-      return { activeModel: path.basename((parsed as EngineConfigFile).activeModel!) };
+    if (parsed && typeof parsed === 'object') {
+      const candidate = parsed as EngineConfigFile;
+
+      return {
+        ...(typeof candidate.activeModel === 'string' ? { activeModel: path.basename(candidate.activeModel) } : {}),
+        ...(isPreferredComputeBackend(candidate.preferredBackend)
+          ? { preferredBackend: candidate.preferredBackend }
+          : {}),
+        ...(isComputeBackend(candidate.activeBackend) ? { activeBackend: candidate.activeBackend } : {}),
+      };
     }
   } catch {
-    // Corrupted config safely falls back to default model.
+    // Corrupted config safely falls back to defaults.
   }
 
   return {};
@@ -127,10 +187,80 @@ function readEngineConfig(engineDir: string): EngineConfigFile {
 function writeEngineConfig(engineDir: string, next: EngineConfigFile): void {
   try {
     fs.mkdirSync(engineDir, { recursive: true });
-    fs.writeFileSync(path.join(engineDir, ENGINE_CONFIG_FILE), JSON.stringify(next, null, 2), 'utf-8');
+
+    const existing = readEngineConfig(engineDir);
+    fs.writeFileSync(
+      path.join(engineDir, ENGINE_CONFIG_FILE),
+      JSON.stringify({ ...existing, ...next }, null, 2),
+      'utf-8',
+    );
   } catch (error) {
     console.warn('[imageEngine] Failed to persist engine-config.json:', error);
   }
+}
+
+export function detectAvailableComputeBackends(
+  platform: NodeJS.Platform = process.platform,
+  options?: {
+    hasFile?: (filePath: string) => boolean;
+    probeNvidiaSmi?: () => boolean;
+  },
+): ImageComputeBackend[] {
+  const backends: ImageComputeBackend[] = ['cpu'];
+
+  if (platform !== 'win32') {
+    return backends;
+  }
+
+  const hasFile = options?.hasFile ?? ((filePath: string) => fs.existsSync(filePath));
+  const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+  const vulkanDll = path.join(systemRoot, 'System32', 'vulkan-1.dll');
+
+  if (hasFile(vulkanDll)) {
+    backends.push('vulkan');
+  }
+
+  const hasNvidia =
+    options?.probeNvidiaSmi?.() ??
+    (() => {
+      try {
+        execFileSync('nvidia-smi', ['-L'], {
+          stdio: 'ignore',
+          timeout: 1500,
+          windowsHide: true,
+        });
+
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+
+  if (hasNvidia) {
+    backends.push('cuda');
+  }
+
+  return backends;
+}
+
+export function resolveComputeBackend(
+  preferred: PreferredComputeBackend = 'auto',
+  available: readonly ImageComputeBackend[] = detectAvailableComputeBackends(),
+): ImageComputeBackend {
+  if (preferred !== 'auto' && available.includes(preferred)) {
+    return preferred;
+  }
+
+  // Prefer Vulkan on auto-detect (works across NVIDIA, AMD, and Intel without extra CUDA runtime pack).
+  if (available.includes('vulkan')) {
+    return 'vulkan';
+  }
+
+  if (available.includes('cuda')) {
+    return 'cuda';
+  }
+
+  return 'cpu';
 }
 
 export function isSupportedModelFilename(filename: string): boolean {
@@ -373,8 +503,16 @@ async function probeHealth(): Promise<boolean> {
 
 export function getImageEngineInfo(): LocalImageEngineInfo {
   const engineDir = getImageEngineDir();
+  const config = readEngineConfig(engineDir);
   const { binaryPath, modelPath, activeModelFilename } = getInstalledPaths(engineDir);
   const { specs, model: recommended } = getRecommendedModelForDir(engineDir);
+  const availableBackends = detectAvailableComputeBackends();
+  const preferredBackend: PreferredComputeBackend = config.preferredBackend ?? 'auto';
+
+  const computeBackend: ImageComputeBackend =
+    config.activeBackend && availableBackends.includes(config.activeBackend)
+      ? config.activeBackend
+      : resolveComputeBackend(preferredBackend, availableBackends);
 
   return {
     status: currentStatus,
@@ -386,6 +524,9 @@ export function getImageEngineInfo(): LocalImageEngineInfo {
     hardwareSpecs: specs,
     recommendedModelId: recommended.id,
     recommendedModelFilename: recommended.filename,
+    computeBackend,
+    preferredBackend,
+    availableBackends,
     ...(currentProgress !== undefined ? { progress: currentProgress } : {}),
     ...(lastEngineError ? { lastError: lastEngineError } : {}),
     ...(downloadingModelId ? { downloadingModelId } : {}),
@@ -715,47 +856,158 @@ function getWindowsBinaryPath(engineDir: string): string | null {
   return fs.existsSync(exePath) && fs.existsSync(dllPath) ? exePath : null;
 }
 
+async function downloadGpuBinaryArchive(options: {
+  engineDir: string;
+  url: string;
+  filename: string;
+  signal?: AbortSignal;
+  onProgress?: (percent: number) => void;
+}): Promise<string | null> {
+  if (!options.url.startsWith(ALLOWED_BINARY_RELEASE_PREFIX)) {
+    return null;
+  }
+
+  fs.mkdirSync(options.engineDir, { recursive: true });
+
+  const targetPath = path.join(options.engineDir, options.filename);
+  const partPath = `${targetPath}.part`;
+  const fetchImpl = getDownloadFetch();
+
+  try {
+    const response = await fetchImpl(options.url, { signal: options.signal });
+
+    if (!response.ok || !response.body) {
+      return null;
+    }
+
+    const totalBytes = Number(response.headers.get('content-length') || 0);
+    const outStream = fs.createWriteStream(partPath);
+
+    let downloaded = 0;
+
+    const progressStream = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        downloaded += chunk.length;
+
+        if (totalBytes > 0) {
+          options.onProgress?.(Math.min(99, Math.floor((downloaded / totalBytes) * 100)));
+        }
+
+        callback(null, chunk);
+      },
+    });
+
+    await pipeline(Readable.fromWeb(response.body as never), progressStream, outStream, {
+      signal: options.signal,
+    });
+
+    if (downloaded < 1024) {
+      fs.unlinkSync(partPath);
+
+      return null;
+    }
+
+    fs.renameSync(partPath, targetPath);
+    options.onProgress?.(100);
+
+    return targetPath;
+  } catch {
+    try {
+      if (fs.existsSync(partPath)) {
+        fs.unlinkSync(partPath);
+      }
+    } catch {
+      // Ignore cleanup errors.
+    }
+
+    return null;
+  }
+}
+
 /**
- * Downloads (if missing), SHA-256 verifies, and extracts the official `stable-diffusion.cpp`
+ * Downloads (if missing), verifies, and extracts the official `stable-diffusion.cpp`
  * Windows x64 `sd-server.exe` binary and runtime DLLs into `engineDir`.
+ * Attempts GPU backend (`vulkan`/`cuda`) when available/preferred and falls back cleanly
+ * to the SHA-256 verified CPU build if the GPU archive fails.
  */
 export async function ensureWindowsServerBinary(options: {
   engineDir: string;
+  preferredBackend?: PreferredComputeBackend;
+  forceRedownload?: boolean;
   signal?: AbortSignal;
   onProgress?: (percent: number) => void;
 }): Promise<string | null> {
   const existing = getWindowsBinaryPath(options.engineDir);
 
-  if (existing) {
+  if (existing && !options.forceRedownload) {
     options.onProgress?.(100);
+
     return existing;
   }
 
-  const zipPath = await downloadModelWithResume({
-    engineDir: options.engineDir,
-    url: SD_SERVER_BINARY_CONFIG.url,
-    filename: SD_SERVER_BINARY_CONFIG.filename,
-    expectedSize: SD_SERVER_BINARY_CONFIG.expectedSize,
-    expectedSha256: SD_SERVER_BINARY_CONFIG.expectedSha256,
-    minFreeBytes: MIN_FREE_DISK_BYTES,
-    signal: options.signal,
-    onProgress: options.onProgress,
-  });
+  const config = readEngineConfig(options.engineDir);
+  const preferred = options.preferredBackend ?? config.preferredBackend ?? 'auto';
+  const resolvedBackend = resolveComputeBackend(preferred);
 
-  if (!zipPath) {
-    return null;
-  }
+  const candidateBackends: ImageComputeBackend[] = resolvedBackend === 'cpu' ? ['cpu'] : [resolvedBackend, 'cpu'];
 
-  try {
-    const exePath = await extractServerBinaryArchive(zipPath, options.engineDir);
-    return getWindowsBinaryPath(options.engineDir) || exePath;
-  } finally {
+  for (const backend of candidateBackends) {
+    if (options.signal?.aborted) {
+      return null;
+    }
+
+    const backendConfig = SD_SERVER_BACKEND_CONFIGS[backend];
+
+    let zipPath: string | null = null;
+
+    if (backendConfig.expectedSha256 && backendConfig.expectedSize) {
+      zipPath = await downloadModelWithResume({
+        engineDir: options.engineDir,
+        url: backendConfig.url,
+        filename: backendConfig.filename,
+        expectedSize: backendConfig.expectedSize,
+        expectedSha256: backendConfig.expectedSha256,
+        minFreeBytes: MIN_FREE_DISK_BYTES,
+        signal: options.signal,
+        onProgress: options.onProgress,
+      });
+    } else {
+      zipPath = await downloadGpuBinaryArchive({
+        engineDir: options.engineDir,
+        url: backendConfig.url,
+        filename: backendConfig.filename,
+        signal: options.signal,
+        onProgress: options.onProgress,
+      });
+    }
+
+    if (!zipPath) {
+      continue;
+    }
+
     try {
-      fs.unlinkSync(zipPath);
+      const exePath = await extractServerBinaryArchive(zipPath, options.engineDir);
+      const verified = getWindowsBinaryPath(options.engineDir) || exePath;
+
+      if (verified) {
+        writeEngineConfig(options.engineDir, { activeBackend: backend });
+
+        return verified;
+      }
     } catch {
-      // Non-fatal cleanup error.
+      console.warn(`[imageEngine] Failed extracting ${backend} archive; falling back if possible.`);
+    } finally {
+      try {
+        if (fs.existsSync(zipPath)) {
+          fs.unlinkSync(zipPath);
+        }
+      } catch {
+        // Non-fatal cleanup error.
+      }
     }
   }
+
+  return null;
 }
 
 async function stopRunningServerProcess(): Promise<void> {
@@ -1288,6 +1540,45 @@ export function setupImageEngine(win: BrowserWindow, trustedOrigin?: string): vo
     const err = await shell.openPath(modelsDir);
 
     return { ok: !err, path: modelsDir, ...(err ? { error: err } : {}) };
+  });
+
+  ipcMain.removeHandler('image-engine:set-backend');
+  ipcMain.handle('image-engine:set-backend', async (event, backend: unknown) => {
+    assertTrusted(event);
+
+    if (!isPreferredComputeBackend(backend)) {
+      throw new Error('Compute backend must be auto, cpu, vulkan, or cuda');
+    }
+
+    const engineDir = getImageEngineDir();
+    writeEngineConfig(engineDir, { preferredBackend: backend });
+
+    await stopRunningServerProcess();
+
+    if (process.platform === 'win32') {
+      broadcastStatus('optimizing', 0, '');
+
+      const controller = new AbortController();
+      activeDownloadController = controller;
+
+      try {
+        await ensureWindowsServerBinary({
+          engineDir,
+          preferredBackend: backend,
+          forceRedownload: true,
+          signal: controller.signal,
+          onProgress: (pct) => broadcastStatus('optimizing', Math.min(95, pct)),
+        });
+      } finally {
+        if (activeDownloadController === controller) {
+          activeDownloadController = null;
+        }
+      }
+    }
+
+    void provisionAndStartSilently();
+
+    return getImageEngineInfo();
   });
 
   ipcMain.removeHandler('image-engine:restart');

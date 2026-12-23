@@ -229,11 +229,13 @@ async function openAICompatibleFetch(input: RequestInfo | URL, init?: RequestIni
 }
 
 export function getOpenAILikeModel(baseURL: string, apiKey: OptionalApiKey, model: string) {
+  const appVersion = typeof __APP_VERSION === 'string' && __APP_VERSION.trim() ? __APP_VERSION.trim() : '';
+
   const openai = createOpenAI({
     baseURL,
     apiKey,
     headers: {
-      'User-Agent': 'NovaBuilder/1.0.4',
+      'User-Agent': appVersion ? `NovaBuilder/${appVersion}` : 'NovaBuilder',
     },
     fetch: openAICompatibleFetch,
   });

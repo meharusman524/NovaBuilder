@@ -44,6 +44,7 @@ import {
 } from 'lucide-react';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
+import { AppUpdateModal } from '~/components/chat/AppUpdateModal';
 import LlmErrorAlert from '~/components/chat/LLMApiAlert';
 import { LiveVoiceModal } from '~/components/chat/LiveVoiceModal';
 import { OllamaModelSettings } from '~/components/chat/OllamaModelSettings';
@@ -1911,6 +1912,7 @@ export default function UserHomeApp({
           </div>
         </main>
       </div>
+      {hasMounted && <AppUpdateModal />}
       {hasMounted && (
         <LiveVoiceModal
           open={isLiveVoiceModalOpen}

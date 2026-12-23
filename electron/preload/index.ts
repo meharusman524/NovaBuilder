@@ -1,6 +1,6 @@
 import { ipcRenderer, contextBridge, type IpcRendererEvent } from 'electron';
 
-const ALLOWED_RECEIVE_CHANNELS = new Set(['ping', 'image-engine:status-changed']);
+const ALLOWED_RECEIVE_CHANNELS = new Set(['ping', 'image-engine:status-changed', 'app-updater:status-changed']);
 
 const ipc = {
   invoke(...args: unknown[]) {
@@ -39,6 +39,7 @@ contextBridge.exposeInMainWorld('imageEngine', {
   selectModel: (filename: string) => ipcRenderer.invoke('image-engine:select-model', filename),
   downloadModel: (modelId: string) => ipcRenderer.invoke('image-engine:download-model', modelId),
   importModel: () => ipcRenderer.invoke('image-engine:import-model'),
+  setBackend: (backend: 'auto' | 'cpu' | 'vulkan' | 'cuda') => ipcRenderer.invoke('image-engine:set-backend', backend),
   openModelsFolder: () => ipcRenderer.invoke('image-engine:open-folder'),
   restartEngine: () => ipcRenderer.invoke('image-engine:restart'),
   onStatusChange: (
@@ -51,6 +52,9 @@ contextBridge.exposeInMainWorld('imageEngine', {
       recommendedModelId?: string;
       recommendedModelFilename?: string;
       downloadingModelId?: string;
+      computeBackend?: 'cpu' | 'vulkan' | 'cuda';
+      preferredBackend?: 'auto' | 'cpu' | 'vulkan' | 'cuda';
+      availableBackends?: Array<'cpu' | 'vulkan' | 'cuda'>;
       hardwareSpecs?: {
         totalRamGb: number;
         freeRamGb: number;
@@ -76,6 +80,9 @@ contextBridge.exposeInMainWorld('imageEngine', {
         recommendedModelId?: string;
         recommendedModelFilename?: string;
         downloadingModelId?: string;
+        computeBackend?: 'cpu' | 'vulkan' | 'cuda';
+        preferredBackend?: 'auto' | 'cpu' | 'vulkan' | 'cuda';
+        availableBackends?: Array<'cpu' | 'vulkan' | 'cuda'>;
         hardwareSpecs?: {
           totalRamGb: number;
           freeRamGb: number;
@@ -92,6 +99,54 @@ contextBridge.exposeInMainWorld('imageEngine', {
 
     return () => {
       ipcRenderer.removeListener('image-engine:status-changed', listener);
+    };
+  },
+});
+
+contextBridge.exposeInMainWorld('appUpdater', {
+  getStatus: () => ipcRenderer.invoke('app-updater:get-status'),
+  checkForUpdates: () => ipcRenderer.invoke('app-updater:check'),
+  downloadUpdate: () => ipcRenderer.invoke('app-updater:download'),
+  quitAndInstall: () => ipcRenderer.invoke('app-updater:install'),
+  onStatusChange: (
+    callback: (snapshot: {
+      status: 'idle' | 'checking' | 'available' | 'downloading' | 'downloaded' | 'not-available' | 'error';
+      currentVersion: string;
+      latestVersion?: string;
+      releaseNotes?: string;
+      progress?: number;
+      bytesPerSecond?: number;
+      transferred?: number;
+      total?: number;
+      error?: string;
+      checkedAt?: string;
+    }) => void,
+  ) => {
+    if (typeof callback !== 'function') {
+      throw new TypeError('Updater status callback must be a function');
+    }
+
+    const listener = (
+      _event: IpcRendererEvent,
+      snapshot: {
+        status: 'idle' | 'checking' | 'available' | 'downloading' | 'downloaded' | 'not-available' | 'error';
+        currentVersion: string;
+        latestVersion?: string;
+        releaseNotes?: string;
+        progress?: number;
+        bytesPerSecond?: number;
+        transferred?: number;
+        total?: number;
+        error?: string;
+        checkedAt?: string;
+      },
+    ) => {
+      callback(snapshot);
+    };
+    ipcRenderer.on('app-updater:status-changed', listener);
+
+    return () => {
+      ipcRenderer.removeListener('app-updater:status-changed', listener);
     };
   },
 });

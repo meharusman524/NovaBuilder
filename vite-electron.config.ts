@@ -1,4 +1,5 @@
 import { execSync } from 'node:child_process';
+import fs from 'node:fs';
 import { reactRouter } from '@react-router/dev/vite';
 import UnoCSS from 'unocss/vite';
 import { defineConfig } from 'vite';
@@ -14,11 +15,21 @@ const getGitHash = () => {
   }
 };
 
+const getPackageVersion = () => {
+  try {
+    const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')) as { version?: string };
+
+    return pkg.version || process.env.npm_package_version || '0.0.0';
+  } catch {
+    return process.env.npm_package_version || '0.0.0';
+  }
+};
+
 export default defineConfig((config) => {
   return {
     define: {
       __COMMIT_HASH: JSON.stringify(getGitHash()),
-      __APP_VERSION: JSON.stringify(process.env.npm_package_version),
+      __APP_VERSION: JSON.stringify(getPackageVersion()),
     },
     resolve: {
       tsconfigPaths: true,

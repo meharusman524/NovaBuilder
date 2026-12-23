@@ -506,9 +506,11 @@ async function providerHealthAction({ context, request }: ActionFunctionArgs): P
       return buildResult(provider.name, 'error', error instanceof Error ? error.message : 'Invalid Base URL.');
     }
 
+    const appVersion = typeof __APP_VERSION === 'string' && __APP_VERSION.trim() ? __APP_VERSION.trim() : '';
+
     const headers: Record<string, string> = {
       Accept: 'application/json',
-      'User-Agent': 'NovaBuilder/1.0.4',
+      'User-Agent': appVersion ? `NovaBuilder/${appVersion}` : 'NovaBuilder',
     };
 
     if (resolvedCreds.apiKey) {

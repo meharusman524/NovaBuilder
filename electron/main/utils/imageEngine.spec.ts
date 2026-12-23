@@ -29,13 +29,16 @@ vi.mock('electron', () => ({
 
 import {
   LOCAL_MODEL_CATALOG,
+  SD_SERVER_BACKEND_CONFIGS,
   SD_SERVER_BINARY_CONFIG,
   SD_TURBO_MODEL_CONFIG,
+  detectAvailableComputeBackends,
   downloadModelWithResume,
   ensureWindowsServerBinary,
   extractServerBinaryArchive,
   isSupportedModelFilename,
   listInstalledModels,
+  resolveComputeBackend,
   selectBestModelForSpecs,
   verifyFileSha256,
 } from './imageEngine';
@@ -416,5 +419,27 @@ describe('Electron local SD-Turbo image engine', () => {
         arch: 'x64',
       }).id,
     ).toBe('sd-turbo-q4');
+  });
+
+  it('detects available Vulkan/CUDA GPU backends and resolves preferred backend with CPU fallback', () => {
+    expect(SD_SERVER_BACKEND_CONFIGS.vulkan.filename).toBe('sd-master-4aaf34b-bin-win-vulkan-x64.zip');
+    expect(SD_SERVER_BACKEND_CONFIGS.cuda.filename).toBe('sd-master-4aaf34b-bin-win-cuda12-x64.zip');
+    expect(SD_SERVER_BACKEND_CONFIGS.cpu.expectedSha256).toBe(SD_SERVER_BINARY_CONFIG.expectedSha256);
+
+    const winWithBoth = detectAvailableComputeBackends('win32', {
+      hasFile: () => true,
+      probeNvidiaSmi: () => true,
+    });
+    expect(winWithBoth).toEqual(['cpu', 'vulkan', 'cuda']);
+    expect(resolveComputeBackend('auto', winWithBoth)).toBe('vulkan');
+    expect(resolveComputeBackend('cuda', winWithBoth)).toBe('cuda');
+    expect(resolveComputeBackend('cpu', winWithBoth)).toBe('cpu');
+
+    const winCpuOnly = detectAvailableComputeBackends('win32', {
+      hasFile: () => false,
+      probeNvidiaSmi: () => false,
+    });
+    expect(winCpuOnly).toEqual(['cpu']);
+    expect(resolveComputeBackend('vulkan', winCpuOnly)).toBe('cpu');
   });
 });

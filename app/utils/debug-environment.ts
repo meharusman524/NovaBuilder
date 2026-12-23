@@ -49,7 +49,10 @@ export async function collectAppInfo(): Promise<AppInfo> {
 
 function getAppVersion(): string {
   try {
-    // Try to get version from environment or default
+    if (typeof __APP_VERSION === 'string' && __APP_VERSION.trim()) {
+      return __APP_VERSION.trim();
+    }
+
     return import.meta.env?.VITE_APP_VERSION || '1.0.0';
   } catch {
     return '1.0.0';
