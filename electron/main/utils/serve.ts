@@ -1,4 +1,4 @@
-import { createReadStream, promises as fs } from 'node:fs';
+import { createReadStream, existsSync, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createReadableStreamFromReadable } from '@react-router/node';
@@ -7,36 +7,99 @@ import mime from 'mime';
 import type { ServerBuild } from 'react-router';
 import { isDev } from './constants';
 
-export async function loadServerBuild(): Promise<any> {
-  if (isDev) {
-    console.log('Dev mode: server build not loaded');
-    return;
+let lastServerBuildError: string | null = null;
+
+export function getLastServerBuildError(): string | null {
+  return lastServerBuildError;
+}
+
+function getUnpackedAppRoots(appPath: string, resourcesPath?: string): string[] {
+  const candidates: string[] = [];
+
+  if (appPath.includes('.asar') && !appPath.includes('.asar.unpacked')) {
+    candidates.push(appPath.replace(/\.asar([\\/]|$)/, '.asar.unpacked$1'));
   }
 
-  const serverBuildPath = path.join(app.getAppPath(), 'build', 'server', 'index.js');
+  if (resourcesPath) {
+    candidates.push(path.join(resourcesPath, 'app.asar.unpacked'));
+  }
+
+  candidates.push(appPath);
+
+  return Array.from(new Set(candidates));
+}
+
+export function resolveServerBuildPath(
+  appPath: string = app.getAppPath(),
+  resourcesPath: string | undefined = process.resourcesPath,
+  pathExists: (candidate: string) => boolean = existsSync,
+): string {
+  const roots = getUnpackedAppRoots(appPath, resourcesPath);
+
+  for (const root of roots) {
+    const candidate = path.join(root, 'build', 'server', 'index.js');
+
+    if (pathExists(candidate)) {
+      return candidate;
+    }
+  }
+
+  return path.join(appPath, 'build', 'server', 'index.js');
+}
+
+export function resolveClientAssetsPath(
+  appPath: string = app.getAppPath(),
+  resourcesPath: string | undefined = process.resourcesPath,
+  pathExists: (candidate: string) => boolean = existsSync,
+): string {
+  const roots = getUnpackedAppRoots(appPath, resourcesPath);
+
+  for (const root of roots) {
+    const candidate = path.join(root, 'build', 'client');
+
+    if (pathExists(candidate)) {
+      return candidate;
+    }
+  }
+
+  return path.join(appPath, 'build', 'client');
+}
+
+export async function loadServerBuild(): Promise<ServerBuild | undefined> {
+  if (isDev) {
+    console.log('Dev mode: server build not loaded');
+    lastServerBuildError = null;
+
+    return undefined;
+  }
+
+  const serverBuildPath = resolveServerBuildPath();
   console.log(`Loading server build... path is ${serverBuildPath}`);
 
   try {
     const fileUrl = pathToFileURL(serverBuildPath).href;
-    const serverBuild: ServerBuild = /** @type {ServerBuild} */ await import(fileUrl);
+    const serverBuild = (await import(fileUrl)) as ServerBuild;
+    lastServerBuildError = null;
     console.log('Server build loaded successfully');
 
-    // eslint-disable-next-line consistent-return
     return serverBuild;
   } catch (buildError) {
-    console.log('Failed to load server build:', {
-      message: (buildError as Error)?.message,
+    const message = buildError instanceof Error ? buildError.message : String(buildError);
+    lastServerBuildError = `${message} (path: ${serverBuildPath})`;
+    console.error('Failed to load server build:', {
+      path: serverBuildPath,
+      message,
       stack: (buildError as Error)?.stack,
-      error: JSON.stringify(buildError, Object.getOwnPropertyNames(buildError as object)),
     });
 
-    return;
+    return undefined;
   }
 }
 
 // serve assets built by vite.
 export async function serveAsset(req: Request, assetsPath: string): Promise<Response | undefined> {
   const url = new URL(req.url);
+
   let decodedPath: string;
 
   try {
@@ -58,7 +121,7 @@ export async function serveAsset(req: Request, assetsPath: string): Promise<Resp
 
   if (!stat?.isFile()) {
     console.log('Not a file:', fullPath);
-    return;
+    return undefined;
   }
 
   // Match the app document's policy so Chromium can start workers from these assets.
@@ -73,6 +136,5 @@ export async function serveAsset(req: Request, assetsPath: string): Promise<Resp
 
   const body = createReadableStreamFromReadable(createReadStream(fullPath));
 
-  // eslint-disable-next-line consistent-return
   return new Response(body, { headers });
 }

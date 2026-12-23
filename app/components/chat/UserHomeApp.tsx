@@ -1,5 +1,6 @@
 import { useStore } from '@nanostores/react';
 import type { UIMessage } from 'ai';
+import { motion, useReducedMotion } from 'framer-motion';
 import {
   ArrowRight,
   BookOpenText,
@@ -135,6 +136,7 @@ export default function UserHomeApp({
   const healthMap = useStore(providerHealthStore);
   const providerSettings = useStore(providersStore);
   const profile = useStore(profileStore);
+  const prefersReducedMotion = useReducedMotion();
 
   const [activeNav, setActiveNav] = useState('Home');
 
@@ -153,6 +155,7 @@ export default function UserHomeApp({
   const [isListening, setIsListening] = useState(false);
   const [isLiveVoiceModalOpen, setIsLiveVoiceModalOpen] = useState(false);
   const [hasMounted, setHasMounted] = useState(false);
+  const shouldReduceMotion = hasMounted && Boolean(prefersReducedMotion);
   const [templateCategory, setTemplateCategory] = useState<'apps' | 'websites'>('apps');
 
   const [showProjectsModal, setShowProjectsModal] = useState(false);
@@ -603,9 +606,9 @@ export default function UserHomeApp({
 
   const getProviderDotClass = useCallback(
     (providerName: string) => {
-      return getProviderReadinessState(providerName, healthMap, modelList, apiKeys).dotClass;
+      return getProviderReadinessState(providerName, hasMounted ? healthMap : {}, modelList, apiKeys).dotClass;
     },
-    [apiKeys, healthMap, modelList],
+    [apiKeys, hasMounted, healthMap, modelList],
   );
 
   const filteredProviders = useMemo(() => {
@@ -1257,7 +1260,13 @@ export default function UserHomeApp({
             {/* 1. Hero Banner Row */}
             <section className="flex flex-nowrap items-center justify-between gap-6 pt-1">
               <div className="flex items-center gap-4 sm:gap-5 min-w-0">
-                <div className="relative w-16 h-16 sm:w-20 sm:h-20 lg:w-24 lg:h-24 rounded-2xl lg:rounded-3xl bg-gradient-to-br from-[#2b1f5c] via-[#191338] to-[#110d26] border border-purple-400/35 shadow-[0_12px_35px_rgba(124,58,237,0.45)] flex items-center justify-center shrink-0">
+                <motion.div
+                  data-testid="hero-brand-badge"
+                  initial={shouldReduceMotion ? false : { opacity: 0, scale: 0.88, y: 12 }}
+                  animate={{ opacity: 1, scale: 1, y: 0 }}
+                  transition={{ duration: shouldReduceMotion ? 0 : 0.45, ease: [0.16, 1, 0.3, 1] }}
+                  className="relative w-16 h-16 sm:w-20 sm:h-20 lg:w-24 lg:h-24 rounded-2xl lg:rounded-3xl bg-gradient-to-br from-[#2b1f5c] via-[#191338] to-[#110d26] border border-purple-400/35 shadow-[0_12px_35px_rgba(124,58,237,0.45)] flex items-center justify-center shrink-0"
+                >
                   <div className="absolute inset-0 rounded-2xl lg:rounded-3xl bg-gradient-to-tr from-blue-500/20 via-purple-500/25 to-fuchsia-500/20 blur-md" />
                   <svg className="relative w-10 h-10 sm:w-12 sm:h-12 lg:w-14 lg:h-14" viewBox="0 0 64 64" fill="none">
                     <defs>
@@ -1269,31 +1278,77 @@ export default function UserHomeApp({
                     </defs>
                     <path d="M14 50V14H22.5L41.5 39.5V14H50V50H41.5L22.5 24.5V50H14Z" fill="url(#novaNGrad)" />
                   </svg>
-                </div>
+                </motion.div>
 
                 <div className="min-w-0">
-                  <h1 className="text-2xl sm:text-3xl lg:text-[38px] font-extrabold tracking-tight text-white leading-[1.12]">
+                  <motion.h1
+                    data-testid="hero-title"
+                    initial={shouldReduceMotion ? false : { opacity: 0, y: 16 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{
+                      duration: shouldReduceMotion ? 0 : 0.5,
+                      delay: shouldReduceMotion ? 0 : 0.06,
+                      ease: [0.16, 1, 0.3, 1],
+                    }}
+                    className="text-2xl sm:text-3xl lg:text-[38px] font-extrabold tracking-tight text-white leading-[1.12]"
+                  >
                     Build web apps
                     <br />
                     with{' '}
                     <span className="text-transparent bg-clip-text bg-gradient-to-r from-[#a78bfa] via-[#c084fc] to-[#818cf8]">
                       AI
                     </span>
-                  </h1>
-                  <p className="text-xs sm:text-sm text-gray-300/85 mt-2 max-w-sm leading-relaxed">
+                  </motion.h1>
+                  <motion.p
+                    data-testid="hero-subtitle"
+                    initial={shouldReduceMotion ? false : { opacity: 0, y: 14 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{
+                      duration: shouldReduceMotion ? 0 : 0.5,
+                      delay: shouldReduceMotion ? 0 : 0.14,
+                      ease: [0.16, 1, 0.3, 1],
+                    }}
+                    className="text-xs sm:text-sm text-gray-300/85 mt-2 max-w-sm leading-relaxed"
+                  >
                     Create, edit and run your projects with the power of local AI. Fast. Private. Powerful.
-                  </p>
+                  </motion.p>
                 </div>
               </div>
 
               {/* Right: Glowing 3D Laptop + </> Code Hologram */}
               <div className="hidden md:flex items-center justify-end relative shrink-0">
-                <div className="absolute -inset-4 bg-gradient-to-r from-indigo-600/30 via-purple-600/35 to-fuchsia-600/30 blur-2xl rounded-full" />
+                <motion.div
+                  initial={shouldReduceMotion ? false : { opacity: 0, scale: 0.9 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  transition={{
+                    duration: shouldReduceMotion ? 0 : 0.65,
+                    delay: shouldReduceMotion ? 0 : 0.12,
+                    ease: [0.16, 1, 0.3, 1],
+                  }}
+                  className="absolute -inset-4 bg-gradient-to-r from-indigo-600/30 via-purple-600/35 to-fuchsia-600/30 blur-2xl rounded-full"
+                />
 
-                <div className="relative flex flex-col items-center">
-                  <div
-                    style={{
-                      transform: 'perspective(850px) rotateY(-12deg) rotateX(3deg)',
+                <motion.div
+                  data-testid="hero-laptop-preview"
+                  initial={shouldReduceMotion ? false : { opacity: 0, x: 26, y: 10, scale: 0.95 }}
+                  animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
+                  whileHover={shouldReduceMotion ? undefined : { y: -4, scale: 1.015 }}
+                  transition={{
+                    duration: shouldReduceMotion ? 0 : 0.58,
+                    delay: shouldReduceMotion ? 0 : 0.15,
+                    ease: [0.16, 1, 0.3, 1],
+                  }}
+                  className="relative flex flex-col items-center"
+                >
+                  <motion.div
+                    initial={
+                      shouldReduceMotion ? false : { transformPerspective: 850, rotateY: -20, rotateX: 9, opacity: 0 }
+                    }
+                    animate={{ transformPerspective: 850, rotateY: -12, rotateX: 3, opacity: 1 }}
+                    transition={{
+                      duration: shouldReduceMotion ? 0 : 0.62,
+                      delay: shouldReduceMotion ? 0 : 0.18,
+                      ease: [0.16, 1, 0.3, 1],
                     }}
                     className="w-52 lg:w-64 h-32 lg:h-36 rounded-t-xl bg-[#0b091c]/95 border-2 border-indigo-400/50 shadow-[0_0_30px_rgba(124,58,237,0.45)] p-3 flex flex-col justify-between overflow-hidden backdrop-blur-md"
                   >
@@ -1322,7 +1377,7 @@ export default function UserHomeApp({
                       </div>
                       <div>{'}'}</div>
                     </div>
-                  </div>
+                  </motion.div>
 
                   <div
                     style={{
@@ -1330,9 +1385,19 @@ export default function UserHomeApp({
                     }}
                     className="w-60 lg:w-72 h-2.5 bg-gradient-to-r from-indigo-400/50 via-purple-300/85 to-indigo-400/50 rounded-b-xl shadow-[0_8px_20px_rgba(139,92,246,0.5)]"
                   />
-                </div>
+                </motion.div>
 
-                <div className="ml-3 flex items-center justify-center">
+                <motion.div
+                  data-testid="hero-code-hologram"
+                  initial={shouldReduceMotion ? false : { opacity: 0, x: 16, scale: 0.85 }}
+                  animate={{ opacity: 1, x: 0, scale: 1 }}
+                  transition={{
+                    duration: shouldReduceMotion ? 0 : 0.52,
+                    delay: shouldReduceMotion ? 0 : 0.25,
+                    ease: [0.16, 1, 0.3, 1],
+                  }}
+                  className="ml-3 flex items-center justify-center"
+                >
                   <svg
                     className="w-11 h-11 lg:w-13 lg:h-13 drop-shadow-[0_0_16px_rgba(192,132,252,0.85)]"
                     viewBox="0 0 64 64"
@@ -1353,7 +1418,7 @@ export default function UserHomeApp({
                       strokeLinejoin="round"
                     />
                   </svg>
-                </div>
+                </motion.div>
               </div>
             </section>
 
