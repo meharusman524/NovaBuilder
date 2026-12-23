@@ -338,13 +338,23 @@ export function getBloggerEnv(cloudflareEnv?: Record<string, unknown>, request?:
   const requestConfigId = overrideConfigId || (request ? readBloggerCookies(request).configId : undefined);
   const customConfig = getBloggerCustomConfig(requestConfigId);
 
-  const clientId = envBloggerClientId || customConfig?.clientId || envGoogleClientId;
-  const clientSecret = envBloggerClientSecret || customConfig?.clientSecret || envGoogleClientSecret;
-  const apiKey = envBloggerApiKey || customConfig?.apiKey || '';
+  let clientId = '';
+  let clientSecret = '';
+  let usingCustomCredentials = false;
 
-  const usingCustomCredentials = Boolean(
-    (!envBloggerClientId || !envBloggerClientSecret) && customConfig?.clientId && customConfig?.clientSecret,
-  );
+  if (envBloggerClientId && envBloggerClientSecret) {
+    clientId = envBloggerClientId;
+    clientSecret = envBloggerClientSecret;
+  } else if (customConfig?.clientId && customConfig?.clientSecret) {
+    clientId = customConfig.clientId;
+    clientSecret = customConfig.clientSecret;
+    usingCustomCredentials = true;
+  } else if (envGoogleClientId && envGoogleClientSecret) {
+    clientId = envGoogleClientId;
+    clientSecret = envGoogleClientSecret;
+  }
+
+  const apiKey = envBloggerApiKey || customConfig?.apiKey || '';
 
   const rawAppUrl =
     readVar('APP_URL') || readVar('VITE_PUBLIC_APP_URL') || resolveRequestOrigin(request) || 'http://localhost:3000';
@@ -641,7 +651,7 @@ export async function getValidBloggerAccessToken(
 
 export async function fetchAuthorizedBloggerBlogsWithStatus(
   accessToken: string,
-): Promise<{ ok: boolean; status: number; blogs: BloggerBlogSummary[] }> {
+): Promise<{ ok: boolean; status: number; blogs: BloggerBlogSummary[]; errorMessage?: string }> {
   const response = await fetch('https://www.googleapis.com/blogger/v3/users/self/blogs', {
     headers: {
       Authorization: `Bearer ${accessToken}`,
@@ -650,10 +660,15 @@ export async function fetchAuthorizedBloggerBlogsWithStatus(
   });
 
   if (!response.ok) {
+    const errPayload = (await response.json().catch(() => ({}))) as {
+      error?: { message?: string };
+    };
+
     return {
       ok: false,
       status: response.status,
       blogs: [],
+      errorMessage: errPayload.error?.message || `Blogger API returned HTTP ${response.status}.`,
     };
   }
 

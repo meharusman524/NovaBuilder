@@ -75,10 +75,12 @@ export async function action({ request, context }: ActionFunctionArgs) {
 
     const apiKey = manualApiKey || env.apiKey;
 
+    let usingSessionCookie = false;
+
     if (!accessToken && sessionId) {
       const originHeader = request.headers.get('Origin');
 
-      if (originHeader && !isAllowedBloggerOrigin(originHeader, env.appUrl)) {
+      if (!isAllowedBloggerOrigin(originHeader, env.appUrl)) {
         return Response.json({ error: 'Forbidden origin' }, { status: 403 });
       }
 
@@ -89,6 +91,7 @@ export async function action({ request, context }: ActionFunctionArgs) {
 
       if (validSession) {
         accessToken = validSession.accessToken;
+        usingSessionCookie = true;
       }
     }
 
@@ -115,10 +118,29 @@ export async function action({ request, context }: ActionFunctionArgs) {
     postsUrl.searchParams.set('maxResults', '50');
     authParams.forEach((value, key) => postsUrl.searchParams.set(key, value));
 
-    const [blogRes, postsRes] = await Promise.all([
+    let [blogRes, postsRes] = await Promise.all([
       fetch(blogUrl.toString(), { headers }),
       fetch(postsUrl.toString(), { headers }),
     ]);
+
+    if ((blogRes.status === 401 || postsRes.status === 401) && usingSessionCookie && sessionId) {
+      const refreshed = await getValidBloggerAccessToken(
+        sessionId,
+        {
+          clientId: env.clientId,
+          clientSecret: env.clientSecret,
+        },
+        true,
+      );
+
+      if (refreshed) {
+        headers.Authorization = `Bearer ${refreshed.accessToken}`;
+        [blogRes, postsRes] = await Promise.all([
+          fetch(blogUrl.toString(), { headers }),
+          fetch(postsUrl.toString(), { headers }),
+        ]);
+      }
+    }
 
     const blogPayload = (await blogRes.json().catch(() => ({}))) as {
       id?: string;

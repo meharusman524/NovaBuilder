@@ -226,6 +226,7 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
   const [bloggerOAuthSessionExpired, setBloggerOAuthSessionExpired] = useState(false);
   const [bloggerHasServerApiKey, setBloggerHasServerApiKey] = useState(false);
   const [bloggerOAuthBlogs, setBloggerOAuthBlogs] = useState<Array<{ id: string; name: string; url: string }>>([]);
+  const [bloggerOAuthBlogsError, setBloggerOAuthBlogsError] = useState<string | null>(null);
   const [bloggerOAuthBusy, setBloggerOAuthBusy] = useState(false);
   const [bloggerLookupBusy, setBloggerLookupBusy] = useState(false);
   const [bloggerPublishMode, setBloggerPublishMode] = useState<'draft' | 'publish' | 'schedule'>('draft');
@@ -667,6 +668,7 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
         hasRefreshToken?: boolean;
         sessionExpired?: boolean;
         blogs?: Array<{ id: string; name: string; url: string }>;
+        blogsError?: string;
       };
 
       const isConnected = Boolean(data.connected);
@@ -686,6 +688,7 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
 
       const blogs = Array.isArray(data.blogs) ? data.blogs : [];
       setBloggerOAuthBlogs(blogs);
+      setBloggerOAuthBlogsError(typeof data.blogsError === 'string' && data.blogsError ? data.blogsError : null);
 
       if (isConnected && blogs.length > 0) {
         const saved = loadSavedBloggerSitePrefs();
@@ -954,6 +957,7 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
       setBloggerHasRefreshToken(false);
       setBloggerOAuthSessionExpired(false);
       setBloggerOAuthBlogs([]);
+      setBloggerOAuthBlogsError(null);
       setBloggerClientIdInput('');
       setBloggerClientSecretInput('');
       toast.info('Cleared saved Blogger OAuth credentials.');
@@ -977,6 +981,7 @@ export function BlogStudioModal({ open, onClose, initialTopic }: BlogStudioModal
       setBloggerHasRefreshToken(false);
       setBloggerOAuthSessionExpired(false);
       setBloggerOAuthBlogs([]);
+      setBloggerOAuthBlogsError(null);
       toast.info('Disconnected Google Blogger account.');
     } catch (error) {
       setBloggerError(error instanceof Error ? error.message : 'Failed to disconnect Google Blogger.');
@@ -1605,9 +1610,22 @@ Output ONLY the revised snippet text inside "body". Do not wrap in quotes or add
       return;
     }
 
-    if (bloggerPublishMode === 'schedule' && !bloggerScheduledAt.trim()) {
-      setBloggerError('Choose a future date and time to schedule your Blogger post.');
-      return;
+    let scheduledIso: string | undefined;
+
+    if (bloggerPublishMode === 'schedule') {
+      if (!bloggerScheduledAt.trim()) {
+        setBloggerError('Choose a future date and time to schedule your Blogger post.');
+        return;
+      }
+
+      const parsedSchedule = new Date(bloggerScheduledAt);
+
+      if (Number.isNaN(parsedSchedule.getTime())) {
+        setBloggerError('Enter a valid date and time to schedule your Blogger post.');
+        return;
+      }
+
+      scheduledIso = parsedSchedule.toISOString();
     }
 
     setBloggerBusy(true);
@@ -1642,7 +1660,7 @@ Output ONLY the revised snippet text inside "body". Do not wrap in quotes or add
         accessToken: bloggerToken.trim() || undefined,
         apiKey: bloggerApiKey.trim() || undefined,
         isDraft: bloggerPublishMode === 'draft',
-        scheduledAt: bloggerPublishMode === 'schedule' ? new Date(bloggerScheduledAt).toISOString() : undefined,
+        scheduledAt: scheduledIso,
         labels: parsedLabels,
         includeCoverImage: bloggerIncludeCover,
       });
@@ -1657,12 +1675,14 @@ Output ONLY the revised snippet text inside "body". Do not wrap in quotes or add
         },
       });
       setBloggerPublishedUrl(result.url);
+
+      const normalizedStatus = (result.status || '').toUpperCase();
       toast.success(
         result.updatedExisting
-          ? 'Updated existing post on Blogger!'
-          : bloggerPublishMode === 'draft'
+          ? `Updated post on Blogger (${normalizedStatus === 'DRAFT' ? 'Draft' : normalizedStatus === 'SCHEDULED' ? 'Scheduled' : 'Live'})!`
+          : normalizedStatus === 'DRAFT'
             ? 'Saved post draft on Blogger!'
-            : bloggerPublishMode === 'schedule'
+            : normalizedStatus === 'SCHEDULED'
               ? 'Scheduled post on Blogger!'
               : 'Published post live on Blogger!',
       );
@@ -3699,6 +3719,7 @@ Output ONLY the revised snippet text inside "body". Do not wrap in quotes or add
                       bloggerOAuthSessionExpired={bloggerOAuthSessionExpired}
                       bloggerHasServerApiKey={bloggerHasServerApiKey}
                       bloggerOAuthBlogs={bloggerOAuthBlogs}
+                      bloggerOAuthBlogsError={bloggerOAuthBlogsError}
                       bloggerOAuthBusy={bloggerOAuthBusy}
                       bloggerLookupBusy={bloggerLookupBusy}
                       bloggerPublishMode={bloggerPublishMode}

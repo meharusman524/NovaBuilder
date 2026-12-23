@@ -878,4 +878,178 @@ describe('WordPress & Blogger external publishing and exports', () => {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it('prevents cross-source OAuth credential mixing, clears expired session cookies, surfaces blogsError, fails fast on API-key-only publish, surfaces update status errors, and enforces Origin on cookie-authenticated stats/lookup', async () => {
+    const { getBloggerEnv, resetBloggerOAuthCacheForTests, saveBloggerCustomConfig, saveBloggerSession } =
+      await import('~/lib/.server/blog/bloggerOAuth');
+
+    const { loader: oauthStatusLoader } = await import('~/routes/api.blog.blogger-oauth.status');
+    const { action: statsAction } = await import('~/routes/api.blog.blogger-stats');
+    const { action: lookupAction } = await import('~/routes/api.blog.blogger-lookup');
+
+    resetBloggerOAuthCacheForTests();
+
+    const originalFetch = globalThis.fetch;
+
+    try {
+      // 1. Atomic credential pairing: partial env clientId must NOT mix with customConfig clientSecret
+      saveBloggerCustomConfig('cfg-atomic', {
+        clientId: 'custom-id.apps.googleusercontent.com',
+        clientSecret: 'custom-secret',
+      });
+
+      const env = getBloggerEnv(
+        {
+          APP_URL: 'https://preview.example.run.app',
+          GOOGLE_BLOGGER_CLIENT_ID: 'orphan-env-id.apps.googleusercontent.com',
+        },
+        new Request('https://preview.example.run.app/api/blog/blogger-oauth/status', {
+          headers: { Cookie: 'oauth_blogger_cfg=cfg-atomic' },
+        }),
+      );
+      expect(env.clientId).toBe('custom-id.apps.googleusercontent.com');
+      expect(env.clientSecret).toBe('custom-secret');
+      expect(env.usingCustomCredentials).toBe(true);
+
+      // 2. Expired/invalid session cookie is cleared on /api/blog/blogger-oauth/status
+      const expiredSessionRes = await oauthStatusLoader({
+        request: new Request('https://preview.example.run.app/api/blog/blogger-oauth/status', {
+          headers: { Cookie: 'oauth_blogger_session=dead-session-id' },
+        }),
+        context: { cloudflare: { env: { APP_URL: 'https://preview.example.run.app' } } },
+      } as never);
+      expect(expiredSessionRes.status).toBe(200);
+      expect(expiredSessionRes.headers.get('Set-Cookie') || '').toContain('Max-Age=0');
+
+      const expiredJson = (await expiredSessionRes.json()) as { connected: boolean };
+      expect(expiredJson.connected).toBe(false);
+
+      // 3. Valid session with Google 403 on blog list surfaces blogsError instead of empty misleading list
+      const validSessionId = 'live-session-403';
+      saveBloggerSession(validSessionId, {
+        accessToken: 'ya29.valid_token',
+        expiresInSec: 3600,
+      });
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const urlStr = String(input);
+
+        if (urlStr === 'https://www.googleapis.com/blogger/v3/users/self/blogs') {
+          return {
+            ok: false,
+            status: 403,
+            json: async () => ({
+              error: { message: 'Blogger API has not been used in project before or it is disabled.' },
+            }),
+          } as Response;
+        }
+
+        if (urlStr === 'https://www.googleapis.com/blogger/v3/blogs/1234567890/posts/existing-1') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              id: 'existing-1',
+              url: 'https://myblog.blogspot.com/2026/12/post.html',
+              status: 'DRAFT',
+            }),
+          } as Response;
+        }
+
+        if (urlStr === 'https://www.googleapis.com/blogger/v3/blogs/1234567890/posts/existing-1/publish') {
+          return {
+            ok: false,
+            status: 403,
+            json: async () => ({ error: { message: 'Publish permission denied.' } }),
+          } as Response;
+        }
+
+        return { ok: false, status: 500, json: async () => ({}) } as Response;
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const cfEnv = { APP_URL: 'https://preview.example.run.app' };
+
+      const status403Res = await oauthStatusLoader({
+        request: new Request('https://preview.example.run.app/api/blog/blogger-oauth/status', {
+          headers: { Cookie: `oauth_blogger_session=${validSessionId}` },
+        }),
+        context: { cloudflare: { env: cfEnv } },
+      } as never);
+
+      const status403Json = (await status403Res.json()) as { connected: boolean; blogsError?: string };
+      expect(status403Json.connected).toBe(true);
+      expect(status403Json.blogsError).toContain('disabled');
+
+      // 4. API key alone fails fast on publish-blogger with 400 (read-only key cannot publish)
+      const callsBeforeApiKeyOnly = fetchMock.mock.calls.length;
+
+      const apiKeyOnlyRes = await bloggerAction({
+        request: new Request('https://preview.example.run.app/api/blog/publish-blogger', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            blogId: '1234567890',
+            apiKey: 'AIzaReadOnlyOnly',
+            title: 'Should Fail Fast',
+            contentHtml: '<p>Hi</p>',
+          }),
+        }),
+        context: { cloudflare: { env: cfEnv } },
+      } as never);
+      expect(apiKeyOnlyRes.status).toBe(400);
+      expect(fetchMock.mock.calls.length).toBe(callsBeforeApiKeyOnly);
+
+      // 5. Updating an existing draft to Live surfaces /publish failure instead of silently returning DRAFT
+      const failedPublishStepRes = await bloggerAction({
+        request: new Request('https://preview.example.run.app/api/blog/publish-blogger', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            blogId: '1234567890',
+            postId: 'existing-1',
+            accessToken: 'ya29.valid_token',
+            isDraft: false,
+            title: 'Should Fail Publish Transition',
+            contentHtml: '<p>Updated</p>',
+          }),
+        }),
+        context: { cloudflare: { env: cfEnv } },
+      } as never);
+      expect(failedPublishStepRes.status).toBe(403);
+
+      const failedPublishStepJson = (await failedPublishStepRes.json()) as { error: string };
+      expect(failedPublishStepJson.error).toContain('Publish permission denied');
+
+      // 6. Strict Origin CSRF check rejects missing Origin header on cookie-authenticated stats and lookup POST
+      const statsNoOriginRes = await statsAction({
+        request: new Request('https://preview.example.run.app/api/blog/blogger-stats', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Cookie: `oauth_blogger_session=${validSessionId}`,
+          },
+          body: JSON.stringify({ blogId: '1234567890' }),
+        }),
+        context: { cloudflare: { env: cfEnv } },
+      } as never);
+      expect(statsNoOriginRes.status).toBe(403);
+
+      const lookupNoOriginRes = await lookupAction({
+        request: new Request('https://preview.example.run.app/api/blog/blogger-lookup', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Cookie: `oauth_blogger_session=${validSessionId}`,
+          },
+          body: JSON.stringify({ url: 'https://myblog.blogspot.com' }),
+        }),
+        context: { cloudflare: { env: cfEnv } },
+      } as never);
+      expect(lookupNoOriginRes.status).toBe(403);
+    } finally {
+      vi.stubGlobal('fetch', originalFetch);
+      resetBloggerOAuthCacheForTests();
+    }
+  });
 });

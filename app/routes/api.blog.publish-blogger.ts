@@ -141,9 +141,11 @@ export async function action({ request, context }: ActionFunctionArgs) {
       }
     }
 
-    if (!accessToken && !apiKey) {
+    if (!accessToken) {
       throw new ValidationError(
-        'Provide a Google OAuth Access Token, Google API Key, or connect via Google OAuth to publish to Blogger.',
+        apiKey
+          ? 'Creating or updating Blogger posts requires connecting Google Blogger OAuth or pasting an OAuth Access Token (an API Key alone is read-only).'
+          : 'Connect Google Blogger via OAuth or enter a Google OAuth Access Token to publish to Blogger.',
       );
     }
 
@@ -308,6 +310,17 @@ export async function action({ request, context }: ActionFunctionArgs) {
           const reverted = (await revertResp.json().catch(() => ({}))) as { status?: string; url?: string };
           resolvedStatus = reverted.status || 'DRAFT';
           resolvedUrl = reverted.url || resolvedUrl;
+        } else {
+          const errData = (await revertResp.json().catch(() => ({}))) as { error?: { message?: string } };
+
+          return Response.json(
+            {
+              error:
+                errData.error?.message ||
+                `Post content updated, but reverting it to Draft failed (HTTP ${revertResp.status}).`,
+            },
+            { status: revertResp.status >= 400 ? revertResp.status : 502 },
+          );
         }
       } else if (!isDraft && currentStatus === 'DRAFT') {
         const publishUrl = new URL(
@@ -334,6 +347,17 @@ export async function action({ request, context }: ActionFunctionArgs) {
           const publishedData = (await publishResp.json().catch(() => ({}))) as { status?: string; url?: string };
           resolvedStatus = publishedData.status || (scheduledIso ? 'SCHEDULED' : 'LIVE');
           resolvedUrl = publishedData.url || resolvedUrl;
+        } else {
+          const errData = (await publishResp.json().catch(() => ({}))) as { error?: { message?: string } };
+
+          return Response.json(
+            {
+              error:
+                errData.error?.message ||
+                `Post content updated, but publishing it ${scheduledIso ? 'on schedule' : 'live'} failed (HTTP ${publishResp.status}).`,
+            },
+            { status: publishResp.status >= 400 ? publishResp.status : 502 },
+          );
         }
       }
     }

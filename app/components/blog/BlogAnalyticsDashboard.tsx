@@ -352,6 +352,7 @@ export function BlogAnalyticsDashboard({
     try {
       const response = await fetch('/api/blog/blogger-stats', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           blogId: resolvedBlogId,

@@ -259,10 +259,12 @@ describe('BlogStudioModal UI & publishing flows', () => {
     expect(screen.getByText('Step-by-Step Publishing Guide (Blogger)')).toBeTruthy();
     expect(screen.getByRole('heading', { name: 'Download & Import Blogger .xml File' })).toBeTruthy();
     expect(screen.getByRole('heading', { name: 'Paste Blogger Post HTML into HTML View' })).toBeTruthy();
-    expect(screen.getByRole('heading', { name: 'Find Your Numeric Blogger Blog ID from the URL' })).toBeTruthy();
+    expect(
+      screen.getByRole('heading', { name: 'Connect Google Cloud OAuth So You Never Re-Enter Tokens' }),
+    ).toBeTruthy();
     expect(screen.getByRole('heading', { name: 'Get a Google OAuth Access Token (OAuth Playground)' })).toBeTruthy();
     expect(
-      screen.getByRole('heading', { name: 'Paste Blog ID & Token, Choose Draft or Live, and Upload' }),
+      screen.getByRole('heading', { name: 'Select Your Blog, Choose Draft / Live / Schedule, and Upload' }),
     ).toBeTruthy();
 
     const oauthPlaygroundImg = screen.getByAltText(
@@ -413,9 +415,9 @@ describe('BlogStudioModal UI & publishing flows', () => {
       expect(screen.getByText(/Google Blogger Connected · Auto-Refresh Active/)).toBeTruthy();
     });
 
-    const blogSelect = screen.getByLabelText('Select & Save Your Blogger Site') as unknown as HTMLSelectElement;
+    const blogSelect = screen.getByLabelText('Your Blogger Site') as unknown as HTMLSelectElement;
     expect(blogSelect.value).toBe('88776655');
-    expect((screen.getByLabelText(/Blogger Blog ID/) as HTMLInputElement).value).toBe('88776655');
+    expect(screen.getByText('Selected Blog ID: 88776655')).toBeTruthy();
     expect(localStorage.getItem('novabuilder_blogger_site_prefs_v1')).toContain('88776655');
 
     // Switch publish mode to Schedule and fill schedule date + labels
@@ -504,14 +506,14 @@ describe('BlogStudioModal UI & publishing flows', () => {
     expect(authAlert.textContent).toMatch(/OAuth Access Token/i);
     expect(fetchMock).not.toHaveBeenCalledWith('/api/blog/publish-blogger', expect.anything());
 
-    // Entering secrets in memory and saving site selection never writes tokens/keys to localStorage
-    fireEvent.change(screen.getByLabelText(/Google OAuth Access Token/), {
+    // Open collapsible manual token & read-only lookup key panel; secrets stay in memory only
+    fireEvent.click(screen.getByRole('button', { name: /Manual 1-Hour Token & URL Lookup Key/i }));
+    fireEvent.change(screen.getByLabelText(/Manual OAuth Access Token/), {
       target: { value: 'ya29.secret-in-memory-token' },
     });
-    fireEvent.change(screen.getByLabelText(/Google Blogger API Key/), {
+    fireEvent.change(screen.getByLabelText(/Public Blog Lookup API Key/), {
       target: { value: 'AIzaSySecretKey123' },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Save Site Selection' }));
 
     const storedPrefs = localStorage.getItem('novabuilder_blogger_site_prefs_v1') || '';
     expect(storedPrefs).toContain('11223344');
@@ -726,7 +728,7 @@ describe('BlogStudioModal UI & publishing flows', () => {
     fireEvent.change(screen.getByLabelText('Google OAuth Client Secret'), {
       target: { value: 'GOCSPX-secret-value' },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Save OAuth Credentials' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save Only' }));
 
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
@@ -829,10 +831,10 @@ describe('BlogStudioModal UI & publishing flows', () => {
       // Readiness checklist appears with 3 guided steps
       expect(await screen.findByLabelText('Blogger publishing readiness')).toBeTruthy();
       expect(screen.getByText('1. OAuth App')).toBeTruthy();
-      expect(screen.getByText('2. Google Sign-In')).toBeTruthy();
+      expect(screen.getByText('2. Sign-In')).toBeTruthy();
       expect(screen.getByText('3. Target Blog')).toBeTruthy();
 
-      fireEvent.click(screen.getByRole('button', { name: 'Set up' }));
+      fireEvent.click(screen.getByRole('button', { name: 'OAuth Setup' }));
       fireEvent.change(await screen.findByLabelText('Google OAuth Client ID'), {
         target: { value: 'oneclick-client.apps.googleusercontent.com' },
       });
@@ -861,7 +863,7 @@ describe('BlogStudioModal UI & publishing flows', () => {
 
       await waitFor(() => {
         expect(screen.getByRole('button', { name: 'Refresh Blogs' })).toBeTruthy();
-        expect((screen.getByLabelText(/Blogger Blog ID/) as HTMLInputElement).value).toBe('11223344');
+        expect(screen.getByText('Selected Blog ID: 11223344')).toBeTruthy();
       });
 
       fireEvent.click(screen.getByRole('button', { name: 'Refresh Blogs' }));

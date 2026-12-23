@@ -14,7 +14,7 @@ Use NovaBuilder to generate, edit, preview, debug, and deploy complete web appli
 4. [Offline Self-Contained Image Engine (Electron + Web)](#offline-self-contained-image-engine-electron--web)
 5. [Quick Start (Web Development)](#quick-start-web-development)
 6. [Environment Variables Guide](#environment-variables-guide)
-7. [Electron Desktop App Guide (Windows / macOS / Linux)](#electron-desktop-app-guide-windows--macos--linux)
+7. [Electron Desktop App Guide & Auto-Updates](#electron-desktop-app-guide--auto-updates)
 8. [Deployment & Docker](#deployment--docker)
 9. [Project Architecture](#project-architecture)
 10. [Scripts & Testing Reference](#scripts--testing-reference)
@@ -65,8 +65,11 @@ Open **Blog & Article Studio** from the workspace to plan, write, illustrate, au
 
 ### Step 2: Generate Cover & Section Images (Self-Contained)
 - Click **AI Image Generator**, **Quick AI Cover**, **Generate All Images**, or any section's **Generate AI** button.
-- Choose a visual style (`Editorial Photo`, `Tech 3D`, `Flat Diagram`, `Studio Illustration`), preview instantly, and insert.
-- Images are automatically converted to `.jpg` and saved into your workspace under `public/images/blog/<slug>-cover.jpg` and `<slug>-sec-<n>.jpg`.
+- Choose from **8 visual styles** with color swatch previews (`Editorial Photo`, `Illustration`, `3D Render`, `Visual Concept`, `Cinematic`, `Minimalist`, `Watercolor`, `Neon Tech`).
+- Use the 1-click offline **Enhance Prompt** button (with **Undo Enhance**), live elapsed timer, **Stop Generation**, and clickable **Recent variations** strip (last 6 generations).
+- Expand **Advanced Options** to customize aspect ratio (`OG Cover` `1200 × 630`, `16:9 Wide` `1024 × 576`, `Square` `1024 × 1024`), quality/speed presets (`Fast`, `Balanced`, `Detailed`), seed lock, and negative prompt.
+- Preview full-size with the accessible **Zoom Lightbox**, **Download `.jpg`** directly, or open **Adjust & Title Overlay** to tweak **Brightness**, **Contrast**, **Saturation**, and bake a headline title overlay into the exported `.jpg`.
+- Images are automatically exported as `.jpg` and saved into your workspace under `public/images/blog/<slug>-cover.jpg` and `<slug>-sec-<n>.jpg`.
 - You can also upload a custom image file or enter a custom Cover Image URL.
 
 ### Step 3: Optimize SEO & Preview Cards
@@ -89,11 +92,11 @@ Open **Blog & Article Studio** from the workspace to plan, write, illustrate, au
 NovaBuilder uses **zero external image APIs** (no third-party stock/image hosts). Image generation runs in two seamless layers:
 
 1. **Layer 1 — Local SD-Turbo AI Engine (`127.0.0.1:7865`, Electron Desktop):**
-   - On Windows Electron startup, `electron/main/utils/imageEngine.ts` silently provisions `%APPDATA%\NovaBuilder\image-engine\`:
-     - Official `stable-diffusion.cpp` Windows x64 binary (`sd-server.exe` + runtime `.dll`s, release `master-1260-4aaf34b`, `20,695,845` bytes, SHA-256 verified)
-     - `sd_turbo_q4_0.gguf` model (`1,847,909,248` bytes, SHA-256 verified, HTTP `Range` resume + 15s stall auto-retry)
+   - On Windows Electron startup, `electron/main/utils/imageEngine.ts` detects PC specs (RAM, CPU cores, free disk) and available compute backends (**Vulkan GPU**, **CUDA GPU**, and **CPU** fallback) and provisions `%APPDATA%\NovaBuilder\image-engine\`:
+     - Official `stable-diffusion.cpp` Windows x64 binaries (release `master-1260-4aaf34b`): auto-selects **Vulkan** (`sd-master-4aaf34b-bin-win-vulkan-x64.zip`) or **CUDA** (`sd-master-4aaf34b-bin-win-cuda12-x64.zip`) when available, with automatic fallback to the SHA-256 verified **CPU** binary (`20,695,845` bytes).
+     - `sd_turbo_q4_0.gguf` model (`1,847,909,248` bytes, SHA-256 verified, HTTP `Range` resume + 15s stall auto-retry), plus support for importing custom `.gguf`, `.safetensors`, or `.ckpt` models and switching acceleration backends directly in the studio.
    - Starts `sd-server.exe` strictly bound to `127.0.0.1:7865` (`shell: false`, `windowsHide: true`).
-   - Blog Studio sends optimal SD-Turbo parameters (`steps: 4`, `cfg_scale: 1.0`, `sampler_name: "euler_a"`, `768x432` cover / `512x512` inline) and converts output to `.jpg`.
+   - Blog Studio sends optimal SD-Turbo parameters (aspect ratio, quality preset, seed lock, and negative prompt) and exports the processed output to `.jpg`.
    - Use the interactive **Image Engine Status Badge** in the Blog Studio header to verify `127.0.0.1:7865` status (`/sdapi/v1/sd-models` and `/health` fallback) at any time.
 
 2. **Layer 2 — Instant Offline Canvas Fallback (Web Mode & During Setup):**
@@ -143,7 +146,7 @@ Copy `.env.example` to `.env.local` and fill in only the integrations you use (a
 
 ---
 
-## Electron Desktop App Guide (Windows / macOS / Linux)
+## Electron Desktop App Guide & Auto-Updates
 
 ### Run Electron in Development
 ```bash
@@ -167,7 +170,12 @@ npm run electron:build:linux
 ```
 Output installers are generated in `dist/`.
 
-> **Note for Windows Offline AI Images:** On first launch with internet access, the desktop app downloads ~20.7 MB (`sd-server.exe` + DLLs) and ~1.85 GB (`sd_turbo_q4_0.gguf`) into `%APPDATA%\NovaBuilder\image-engine\`. Once complete (`Image Engine: Local AI Ready`), AI blog images work 100% offline.
+### In-App Auto-Updater & Release Version Sync
+- **In-App Update Modal (`AppUpdateModal`)**: Users running older desktop versions automatically receive an in-app popup integrated with `electron-updater` via the sender-validated `window.appUpdater` IPC bridge. It displays current vs. latest version, plain-text release notes, **Update Now** / **Restart & Install**, live download progress and speed, or **Later** (postpones the reminder for 24 hours).
+- **Web Fallback**: In browser mode, the updater checks the latest GitHub release at `meharusman524/NovaBuilder` and links directly to the release page.
+- **Automated Version Sync & Release Metadata (`.github/workflows/electron.yml`)**: Pushing a semver tag (e.g. `v1.0.5`) or running the workflow with a `tag` input automatically syncs `package.json` to that version before building, injects `__APP_VERSION` dynamically across the app and API headers, and publishes installers alongside `*.blockmap` and `latest*.yml` files required by `electron-update.yml`.
+
+> **Note for Windows Offline AI Images:** On first launch with internet access, the desktop app downloads the `sd-server.exe` binary (Vulkan/CUDA GPU when available, or ~20.7 MB SHA-256 verified CPU fallback) and ~1.85 GB (`sd_turbo_q4_0.gguf`) into `%APPDATA%\NovaBuilder\image-engine\`. Once complete (`Local AI Ready`), AI blog images work 100% offline.
 
 ---
 
@@ -205,12 +213,13 @@ docker compose up --build
 ├── app/
 │   ├── components/
 │   │   ├── @settings/       # Providers, MCP, GitHub, GitLab, Supabase, Netlify, Vercel tabs
-│   │   ├── blog/            # BlogStudioModal, SEO Analyzer, Analytics, Publish Guide, Picker
-│   │   ├── chat/            # Chat interface, prompt enhancer, markdown/artifact renderers
+│   │   ├── blog/            # BlogStudioModal, SEO Analyzer, Analytics, Publish Guide, studio/BlogImagePickerModal
+│   │   ├── chat/            # Chat interface, AppUpdateModal, prompt enhancer, markdown/artifact renderers
 │   │   ├── workbench/       # CodeMirror editor, FileTree, DiffView, Preview, Xterm terminal
 │   │   └── onboarding/      # First-run onboarding modal
 │   ├── lib/
-│   │   ├── blog/            # blogAiService, blogDraftStore, blogImageService, external publish
+│   │   ├── api/             # Web/Electron update checker helpers (updates.ts)
+│   │   ├── blog/            # blogAiService, blogDraftStore, blogImagePrompts, blogImageService, external publish
 │   │   ├── modules/llm/     # 20+ AI provider adapters & local model discovery
 │   │   ├── runtime/         # WebContainer action runner
 │   │   └── stores/          # Nanostores workspace/chat/provider/deploy state
@@ -218,14 +227,18 @@ docker compose up --build
 │   └── styles/              # Global SCSS & UnoCSS styles
 ├── electron/
 │   ├── main/
-│   │   ├── index.ts         # App lifecycle, IPC registration, image engine boot
+│   │   ├── index.ts         # App lifecycle, IPC registration, auto-updater & image engine boot
 │   │   ├── vite.config.ts   # Vite build config for Electron main (all Node built-ins external)
 │   │   └── utils/
-│   │       └── imageEngine.ts # Verified sd-server.exe + SD-Turbo Q4_0 offline provisioner
-│   └── preload/             # Context-isolated IPC bridge (window.ipc, window.imageEngine)
+│   │       ├── auto-update.ts # electron-updater IPC bridge, status broadcasts, native fallback
+│   │       └── imageEngine.ts # GPU (Vulkan/CUDA) + CPU verified sd-server.exe & SD-Turbo provisioner
+│   └── preload/             # Context-isolated IPC bridge (window.ipc, window.imageEngine, window.appUpdater)
+├── .github/workflows/
+│   └── electron.yml         # Cross-platform Electron build, semver version sync, and release publish
 ├── docs/                    # MkDocs project documentation
 ├── tests/                   # Unit, integration, and performance test suites
 ├── e2e-tests/               # Playwright browser E2E tests
+├── electron-update.yml      # GitHub Releases auto-updater feed configuration (meharusman524/NovaBuilder)
 ├── vite.config.ts           # Main Vite + React Router + Cloudflare + UnoCSS configuration
 └── wrangler.jsonc           # Cloudflare Workers deployment config
 ```
@@ -254,6 +267,8 @@ docker compose up --build
 
 - **Pre-warming / Cold Dev Server Slow Start**: First boot compiles SSR routes inside `workerd` and optimizes dependencies (`vite.config.ts`). If interrupted during cold start, wait a few seconds for port `3000` or restart the dev server (`npm run dev`).
 - **Blog Studio shows `Image Engine: Offline Canvas` in Browser**: `sd-server.exe` only runs inside the **Electron desktop build**. Browser mode automatically uses the instant offline Canvas `.jpg` generator instead.
+- **GPU Backend Fallback (`Vulkan` / `CUDA` → `CPU`)**: If a GPU archive download fails or drivers are unavailable, `imageEngine.ts` automatically falls back to the SHA-256 verified CPU binary. You can also force **CPU (Compatible)** or switch backends from the **Acceleration** dropdown inside Blog Image Studio.
+- **Auto-Updater Not Detecting a New GitHub Release**: Confirm the release was created from a semver tag (`v1.x.x`) via `.github/workflows/electron.yml` so `package.json`, `latest*.yml`, and `*.blockmap` files are synced and attached to the release.
 - **Electron Setup Stuck or Partial `.part` File (`%APPDATA%\NovaBuilder\image-engine\`)**: The downloader uses 15s stall detection with 3 automatic HTTP `Range` resume retries. If an older build left a corrupted `0 KB` `.zip` or `.part` file, delete that file from `%APPDATA%\NovaBuilder\image-engine\`, pull the latest code, and rebuild (`npm run electron:build:deps` / `npm run electron:build:win`).
 - **GitHub Sync Skipping Docs**: `.gitignore` ignores general `*.md` scratch files while explicitly keeping `!README.md` and `!docs/mcp-tool-migration.md`.
 

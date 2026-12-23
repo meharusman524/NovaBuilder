@@ -2,7 +2,12 @@ import type { ActionFunctionArgs, LoaderFunctionArgs } from 'react-router';
 import { toApiErrorResponse, ValidationError } from '~/lib/.server/api/errors';
 import { normalizeProviderBaseUrl } from '~/lib/.server/api/provider-url';
 import { readJsonBody } from '~/lib/.server/api/read-body';
-import { getBloggerEnv, getValidBloggerAccessToken, readBloggerCookies } from '~/lib/.server/blog/bloggerOAuth';
+import {
+  getBloggerEnv,
+  getValidBloggerAccessToken,
+  isAllowedBloggerOrigin,
+  readBloggerCookies,
+} from '~/lib/.server/blog/bloggerOAuth';
 import { createScopedLogger } from '~/utils/logger';
 
 const logger = createScopedLogger('api.blog.blogger-lookup');
@@ -38,7 +43,15 @@ async function performBloggerLookup(params: {
   const { sessionId } = readBloggerCookies(request);
   const effectiveApiKey = manualApiKey.trim() || env.apiKey;
 
-  const sessionToken = manualAccessToken.trim()
+  if (!manualAccessToken.trim() && sessionId && request.method === 'POST') {
+    const originHeader = request.headers.get('Origin');
+
+    if (!isAllowedBloggerOrigin(originHeader, env.appUrl)) {
+      return Response.json({ error: 'Forbidden origin' }, { status: 403 });
+    }
+  }
+
+  let sessionToken = manualAccessToken.trim()
     ? null
     : await getValidBloggerAccessToken(sessionId, {
         clientId: env.clientId,
@@ -85,6 +98,23 @@ async function performBloggerLookup(params: {
   }
 
   let response = await fetch(buildLookupRequest(safeBlogUrl).toString(), { headers });
+
+  if (response.status === 401 && !manualAccessToken.trim() && sessionToken && sessionId) {
+    const refreshed = await getValidBloggerAccessToken(
+      sessionId,
+      {
+        clientId: env.clientId,
+        clientSecret: env.clientSecret,
+      },
+      true,
+    );
+
+    if (refreshed) {
+      sessionToken = refreshed;
+      headers.Authorization = `Bearer ${refreshed.accessToken}`;
+      response = await fetch(buildLookupRequest(safeBlogUrl).toString(), { headers });
+    }
+  }
 
   if (response.status === 404) {
     const originUrl = new URL(safeBlogUrl).origin;

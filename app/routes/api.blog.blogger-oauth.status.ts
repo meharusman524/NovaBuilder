@@ -37,8 +37,16 @@ export async function loader({ request, context }: LoaderFunctionArgs) {
   });
 
   if (!valid) {
-    return Response.json(
-      {
+    deleteBloggerSession(sessionId);
+
+    const headers = new Headers({
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
+    });
+    headers.append('Set-Cookie', buildBloggerSessionCookieHeader('', 0, isHttps));
+
+    return new Response(
+      JSON.stringify({
         configured: env.configured,
         usingCustomCredentials: env.usingCustomCredentials,
         hasApiKey: Boolean(env.apiKey),
@@ -47,8 +55,8 @@ export async function loader({ request, context }: LoaderFunctionArgs) {
         hasRefreshToken: false,
         blogs: [],
         sessionExpired: true,
-      },
-      { headers: { 'Cache-Control': 'no-store' } },
+      }),
+      { status: 200, headers },
     );
   }
 
@@ -104,6 +112,7 @@ export async function loader({ request, context }: LoaderFunctionArgs) {
       hasRefreshToken: Boolean(valid.session.refreshToken),
       expiresAt: valid.session.expiresAt,
       blogs: blogsResult.blogs,
+      ...(blogsResult.ok ? {} : { blogsError: blogsResult.errorMessage || 'Could not load Blogger sites.' }),
     },
     { headers: { 'Cache-Control': 'no-store' } },
   );

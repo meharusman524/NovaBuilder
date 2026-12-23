@@ -87,29 +87,6 @@ const WORDPRESS_STEPS: GuideStep[] = [
 
 const BLOGGER_STEPS: GuideStep[] = [
   {
-    number: '00',
-    method: 'Recommended · Connect Once (Auto-Refresh Token)',
-    title: 'Connect Google Cloud Credentials So You Never Re-Enter Tokens',
-    summary:
-      'Set up an OAuth 2.0 Client ID & Secret once in Google Cloud Console so NovaBuilder saves your Blogger connection, refreshes expired tokens automatically, and lists all your blogs.',
-    bullets: [
-      'Open Google Cloud Console → APIs & Services → Library, search "Blogger API v3", and click Enable.',
-      'Open Credentials (https://console.cloud.google.com/apis/credentials), click Create Credentials → OAuth client ID → Web application.',
-      'Under Authorized redirect URIs, paste your app callback URL ending in /auth/blogger/callback (copy it directly from the Upload to Blogger card above).',
-      'Copy the Client ID and Client Secret into "OAuth App Setup" inside the Upload to Blogger panel above (or set GOOGLE_BLOGGER_CLIENT_ID and GOOGLE_BLOGGER_CLIENT_SECRET in .env). Optionally add an API Key as GOOGLE_BLOGGER_API_KEY for URL lookup.',
-      'Click Connect Google Blogger once—NovaBuilder stores a refresh token securely on the server, auto-saves your Blog ID, and lets you publish, schedule, or update posts anytime.',
-    ],
-    tip: 'If you prefer zero setup, use Method A (.xml Import) or Method B (Copy HTML) below—or paste a manual 1-hour token from Step 04.',
-    imageSrc: '/assets/blog-guide/blogger_detail_oauth_playground_1797152488368.jpg',
-    imageAlt: 'Google OAuth 2.0 flow for connecting Blogger API v3 and refreshing tokens automatically',
-    imageGuideNote:
-      'Once your Google Cloud Client ID & Secret are saved in OAuth App Setup (or .env), clicking Connect Google Blogger handles authorization and token refresh automatically.',
-    copyItems: [
-      { label: 'Google Cloud Credentials', value: 'https://console.cloud.google.com/apis/credentials' },
-      { label: 'Blogger API Scope', value: 'https://www.googleapis.com/auth/blogger' },
-    ],
-  },
-  {
     number: '01',
     method: 'Method A · Easiest (No Token Needed)',
     title: 'Download & Import Blogger .xml File',
@@ -147,42 +124,44 @@ const BLOGGER_STEPS: GuideStep[] = [
   },
   {
     number: '03',
-    method: 'Method C · Direct API Upload (1 of 3)',
-    title: 'Find Your Numeric Blogger Blog ID from the URL',
+    method: 'Method C · Recommended Direct API (Connect Once)',
+    title: 'Connect Google Cloud OAuth So You Never Re-Enter Tokens',
     summary:
-      'To use the Direct Upload form directly from NovaBuilder, first grab your 19-digit Blog ID from your Blogger dashboard web address.',
+      'Set up an OAuth 2.0 Client ID & Secret once in Google Cloud Console so NovaBuilder lists your blogs automatically and refreshes expired tokens behind the scenes.',
     bullets: [
-      'Open https://www.blogger.com in your browser and select the blog you want to publish to.',
-      'Click Posts (or Settings) in the left menu so the dashboard URL loads in the browser address bar.',
-      'Look at the address bar URL: https://www.blogger.com/blog/posts/2399953281029481 (or ?blogID=2399953281029481).',
-      'Copy ONLY those numeric digits (do not copy https:// or slashes) — that number is your Blogger Blog ID.',
+      'Open Google Cloud Console → APIs & Services → Library, search "Blogger API v3", and click Enable.',
+      'Open Credentials, click Create Credentials → OAuth client ID → Web application.',
+      'Under Authorized redirect URIs, paste your callback URL ending in /auth/blogger/callback (copy it from OAuth Setup above).',
+      'Open OAuth Setup in Upload to Blogger, paste your Client ID & Client Secret, and click Save & Connect Google Blogger.',
     ],
-    tip: 'Your Blog ID never changes for that blog, so you can save it in your notes for future uploads.',
+    tip: 'If your Google Cloud Consent Screen is in Testing mode, add your Gmail address under Test Users.',
     imageSrc: '/assets/blog-guide/blogger_step_blogid_oauth_1797151907641.jpg',
     imageAlt: 'Browser address bar highlighting numeric Blogger Blog ID and Google OAuth 2.0 blogger scope token',
     imageGuideNote:
-      'Top half shows the browser URL bar: highlight and copy ONLY the numbers after /posts/ or blogID=. Bottom half shows the Blogger OAuth scope needed in the next step.',
-    copyItems: [{ label: 'Blogger Dashboard', value: 'https://www.blogger.com' }],
+      'Shows both where your numeric Blog ID appears in Blogger URLs and the Blogger API scope requested during OAuth sign-in.',
+    copyItems: [
+      { label: 'Google Cloud Credentials', value: 'https://console.cloud.google.com/apis/credentials' },
+      { label: 'Blogger API Scope', value: 'https://www.googleapis.com/auth/blogger' },
+    ],
   },
   {
     number: '04',
-    method: 'Method C · Direct API Upload (2 of 3)',
+    method: 'Method D · Optional Manual Token (1-Hour Fallback)',
     title: 'Get a Google OAuth Access Token (OAuth Playground)',
     summary:
-      'Generate a temporary 1-hour Access Token using Google’s official OAuth 2.0 Playground so NovaBuilder has permission to post to your blog.',
+      'Prefer not to create a Google Cloud OAuth app? Generate a temporary 1-hour Access Token from Google OAuth Playground and paste it under Manual 1-Hour Token.',
     bullets: [
       'Open https://developers.google.com/oauthplayground in a new browser tab.',
-      'Under "Step 1 · Select & authorize APIs" on the left, scroll down and expand Blogger API v3.',
-      'Check the scope https://www.googleapis.com/auth/blogger (you can copy-paste it into the scope box too), then click the blue "Authorize APIs" button and sign in with your Blogger Gmail.',
-      'Under "Step 2 · Exchange authorization code for tokens", click "Exchange authorization code for tokens".',
-      'In Step 3 on the right, copy the entire "Access token" string (it always starts with ya29.a0...).',
+      'Under "Step 1 · Select & authorize APIs" on the left, expand Blogger API v3 and check https://www.googleapis.com/auth/blogger.',
+      'Click "Authorize APIs" and sign in with your Blogger Gmail.',
+      'Under "Step 2", click "Exchange authorization code for tokens" and copy the ya29.a0... Access token.',
     ],
-    tip: 'If the token expires after 60 minutes, simply click "Exchange authorization code for tokens" or authorize again to get a fresh ya29.a0 token.',
+    tip: 'Note: A Blogger API Key alone is read-only and cannot publish posts — use OAuth Sign-In or a ya29.a0 Access Token to publish.',
     imageSrc: '/assets/blog-guide/blogger_detail_oauth_playground_1797152488368.jpg',
     imageAlt:
       'Google OAuth 2.0 Playground 3-step visual guide selecting Blogger API v3, exchanging code, and copying ya29.a0 Access token',
     imageGuideNote:
-      'Follow the 3 numbered callouts left to right: (1) Expand Blogger API v3, check .../auth/blogger & click Authorize APIs → (2) Click Exchange authorization code for tokens → (3) Copy the ya29.a0 Access token.',
+      'Follow the 3 numbered callouts left to right: (1) Expand Blogger API v3 & authorize → (2) Exchange authorization code for tokens → (3) Copy the ya29.a0 Access token.',
     copyItems: [
       { label: 'OAuth Playground URL', value: 'https://developers.google.com/oauthplayground' },
       { label: 'Blogger API Scope', value: 'https://www.googleapis.com/auth/blogger' },
@@ -194,22 +173,22 @@ const BLOGGER_STEPS: GuideStep[] = [
   },
   {
     number: '05',
-    method: 'Method C · Direct API Upload (3 of 3)',
-    title: 'Paste Blog ID & Token, Choose Draft or Live, and Upload',
+    method: 'Method C / D · Publish, Schedule, or Update',
+    title: 'Select Your Blog, Choose Draft / Live / Schedule, and Upload',
     summary:
-      'Once you have your numeric Blog ID and ya29.a0 Access Token, enter them into NovaBuilder’s Upload to Blogger card to push your article.',
+      'Once signed in (or using a manual Blog ID + token), choose whether to save as Draft, publish Live, schedule for later, or update an existing post.',
     bullets: [
-      'Paste the numeric Blog ID from Step 03 into the "Blogger Blog ID" box above.',
-      'Paste the ya29.a0... Access Token from Step 04 into the "Google OAuth Access Token" box.',
-      'Select "Save as Blogger Draft" (safest—lets you inspect formatting in Blogger first) or "Publish Live on Blogger".',
-      'Click Upload to Blogger. Within seconds you will see the green confirmation message with your Blogger post URL.',
+      'Pick your site from Your Blogger Site (when signed in) or enter your numeric Blog ID manually (auto-saved).',
+      'Optionally add comma-separated Post Labels / Tags and choose whether to include your cover image.',
+      'Pick Save as Blogger Draft, Publish Live on Blogger, or Schedule Publish Date & Time.',
+      'Click Upload to Blogger (or Update on Blogger for previously uploaded drafts).',
     ],
-    tip: 'Your Access Token stays strictly in memory for that single request and is never saved to cookies or server logs.',
+    tip: 'Tokens and keys are kept strictly in session memory / HttpOnly server sessions and are never stored in browser localStorage.',
     imageSrc: '/assets/blog-guide/blogger_detail_paste_upload_1797152487941.jpg',
     imageAlt:
       'Upload to Blogger form showing numbered inputs for Blog ID, OAuth Access Token, status selector, Upload button, and success message',
     imageGuideNote:
-      'Follow arrows 1 to 4: (1) Paste Blog ID → (2) Paste ya29.a0... Token → (3) Pick Draft or Publish Live → (4) Click Upload to Blogger to see the green confirmation.',
+      'Select your target blog, pick Draft / Live / Schedule, and click Upload to Blogger to get the direct link to your post.',
   },
 ];
 
